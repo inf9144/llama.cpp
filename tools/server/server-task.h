@@ -77,6 +77,8 @@ struct server_control_response {
     mtmd_helper_gen_audio_out_mode out_mode  = MTMD_HELPER_GEN_AUDIO_OUT_AUTO;
     common_params_sampling         sampling;       // of the text tokens: tool call grammar and preserved tokens
     int32_t                        n_predict = -1; // text tokens and audio frames, -1: until the context is full
+    std::string                    lang;           // empty: model default
+    std::string                    voice;          // empty: model default
 };
 
 struct task_params {
@@ -224,6 +226,7 @@ struct server_task {
     struct decision {
         std::vector<llama_token> labels;       // logits of these tokens, at the last prompt token
         std::vector<int32_t>     label_groups; // if set, number of labels per output, the output is their max
+        std::vector<int32_t>     label_pos;    // if set, prompt position of each output, else the last token
         std::vector<int32_t>     markers;      // embeddings[column] at these prompt positions
         int32_t                  column = 0;
         // if set, embeddings is [q | k], and the output is instead the scaled dot product of q[pointer] and k[marker]
@@ -240,18 +243,21 @@ struct server_task {
             for (const int32_t marker : markers) {
                 pos = pos < 0 ? marker : std::min(pos, marker);
             }
-            for (size_t i = 0; i < order.size(); i++) {
-                if (order[i] != 0) {
+            for (size_t i = 0; i < span.size(); i++) {
+                if (span[i] != 0) {
                     return pos < 0 ? (int32_t) i : std::min(pos, (int32_t) i);
                 }
             }
             return pos;
         }
 
-        // for a joint head: one value per prompt token, see llama_batch_ext_set_decision_order()
-        // the scores are the first n_scores rows of the embeddings
-        std::vector<int32_t> order;
-        int32_t              n_scores = 0;
+        // joint head: span id of each prompt token, see llama_batch_ext_set_pool_span()
+        std::vector<int32_t> span;
+        // llama_pool_span_type of span k at index k - 1
+        std::vector<int32_t> span_types;
+
+        // one value per prompt token, see llama_batch_ext_set_attn_scope()
+        std::vector<int32_t> attn_scope;
     };
     decision decision;
 
@@ -275,7 +281,7 @@ struct server_task {
             case SERVER_TASK_TYPE_RERANK:
                 return true;
             case SERVER_TASK_TYPE_DECISION:
-                return !decision.markers.empty() || !decision.order.empty() || decision.pooled;
+                return !decision.markers.empty() || !decision.span.empty() || decision.pooled;
             default:
                 return false;
         }
@@ -599,7 +605,7 @@ struct server_task_result_embd : server_task_result {
 
 // one event of a realtime conversation: text and audio of the response being generated, or its end
 struct server_task_result_realtime : server_task_result {
-    std::string        text;
+    common_chat_input  content;             // the text with its token
     std::vector<float> audio;               // PCM F32 at the sample rate of mtmd_gen_audio_get_info()
     bool               response_done = false;
     bool               cancelled     = false;
@@ -725,105 +731,6 @@ struct server_task_result_get_lora : server_task_result {
 
 struct server_task_result_apply_lora : server_task_result {
     virtual json to_json() override;
-};
-
-struct server_prompt {
-    server_tokens tokens;
-
-    // a checkpoint does not change after it is created, so the prompt cache shares it with the slot instead of a copy
-    std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
-
-    // Runtime identity of the saved SSD snapshot. Invalidate before changing KV or prompt metadata.
-    mutable uint64_t ssd_snapshot_id = 0;
-
-    void invalidate_ssd_snapshot() {
-        ssd_snapshot_id = 0;
-    }
-
-    void clear() {
-        tokens.clear();
-        checkpoints.clear();
-        invalidate_ssd_snapshot();
-    }
-
-    int n_tokens() const {
-        return tokens.size();
-    }
-
-    server_prompt clone() const {
-        return server_prompt {
-            tokens.clone(),
-            checkpoints,
-            ssd_snapshot_id,
-        };
-    }
-};
-
-struct server_prompt_data {
-    common_state_data main;
-    common_state_data drft;
-
-    size_t size() const {
-        return main.size() + drft.size();
-    }
-};
-
-struct server_prompt_cache_state {
-    server_prompt prompt;
-    server_prompt_data data;
-
-    size_t size() const {
-        size_t res = data.size();
-
-        for (const auto & ckpt : prompt.checkpoints) {
-            res += ckpt->size();
-        }
-
-        return res;
-    }
-};
-
-struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, server_prompt_cache_ssd * ssd = nullptr) {
-        this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
-        this->limit_tokens = limit_tokens;
-        this->ssd          = ssd;
-        this->ram_enabled  = limit_size_mib != 0;
-    }
-
-    std::list<server_prompt_cache_state> states;
-
-    bool ram_enabled = true;
-
-    // in bytes, 0 = no limit
-    size_t limit_size = 0;
-
-    // in tokens, 0 = no limit
-    size_t limit_tokens = 0;
-
-    // optional persistent second tier, nullptr when disabled
-    server_prompt_cache_ssd * ssd = nullptr;
-
-    // State accessors separate snapshot capture from cache storage.
-    decltype(llama_state_seq_get_size_ext) * get_state_size = llama_state_seq_get_size_ext;
-    decltype(llama_state_seq_get_data_ext) * get_state_data = llama_state_seq_get_data_ext;
-
-    size_t size() const;
-
-    size_t n_tokens() const;
-
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
-
-    // true when the prompt is already fully contained in the RAM cache
-    bool is_in_cache(const server_prompt & prompt) const;
-
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
-
-    // save the current slot state into the RAM cache, called only when the slot is about to be replaced
-    // returns true when the state is retained in the RAM or SSD tier
-    bool save_state(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
-
-    void update();
 };
 
 // used exclusively by router mode

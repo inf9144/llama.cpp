@@ -1,6 +1,8 @@
 #include "../ggml-cuda/fattn-qsa.cuh"
 
-#include "../ggml-cuda/fattn-tile.cuh"
+#include "fattn-rdna3/fattn-tile.cuh"
+
+using namespace ggml::hip_rdna3_fattn;
 
 #include "qsa-select.cuh"
 

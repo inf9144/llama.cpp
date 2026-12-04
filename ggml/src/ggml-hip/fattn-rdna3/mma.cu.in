@@ -1,0 +1,18 @@
+// Built separately per head shape to keep hipcc memory bounded.
+#include "fattn-mma-f16.cuh"
+
+namespace ggml::hip_rdna3_fattn {
+#define INSTANTIATE(G) \
+    DECL_FATTN_MMA_F16_CASE(@DKQ@, @DV@, 16/G, G); \
+    DECL_FATTN_MMA_F16_CASE(@DKQ@, @DV@, 32/G, G); \
+    DECL_FATTN_MMA_F16_CASE(@DKQ@, @DV@, 64/G, G)
+#if @DKQ@ == 192
+INSTANTIATE(16);
+#else
+INSTANTIATE(1);
+INSTANTIATE(2);
+INSTANTIATE(4);
+#endif
+INSTANTIATE(8);
+#undef INSTANTIATE
+} // namespace ggml::hip_rdna3_fattn

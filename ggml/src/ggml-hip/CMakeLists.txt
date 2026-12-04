@@ -51,8 +51,8 @@ if (GGML_HIP_RCCL)
     find_package(rccl REQUIRED)
 endif()
 
-if (${hip_VERSION} VERSION_LESS 6.1)
-    message(FATAL_ERROR "At least ROCM/HIP V6.1 is required")
+if (${hip_VERSION} VERSION_LESS 6.3)
+    message(FATAL_ERROR "At least ROCM/HIP V6.3 is required")
 endif()
 
 message(STATUS "HIP and hipBLAS found")
@@ -61,24 +61,45 @@ file(GLOB   GGML_HEADERS_ROCM "../ggml-cuda/*.cuh")
 list(APPEND GGML_HEADERS_ROCM "../../include/ggml-cuda.h")
 
 file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
-list(APPEND GGML_SOURCES_ROCM "${CMAKE_CURRENT_SOURCE_DIR}/fattn-qsa.cu")
-list(APPEND GGML_SOURCES_ROCM "${CMAKE_CURRENT_SOURCE_DIR}/moe-cache.cu")
-file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-tile*.cu")
-list(APPEND GGML_SOURCES_ROCM ${SRCS})
-file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-mma*.cu")
-list(APPEND GGML_SOURCES_ROCM ${SRCS})
+list(APPEND GGML_SOURCES_ROCM "${CMAKE_CURRENT_SOURCE_DIR}/fattn-qsa.cu" "${CMAKE_CURRENT_SOURCE_DIR}/moe-cache.cu")
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmf*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 
-ggml_cuda_fattn_vec_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
+ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
+
+# Retain the tested gfx11 attention instances independently of the upstream
+# type matrix. Both paths use the same ROCm backend and scratch allocator.
+set(RDNA3_FATTN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/fattn-rdna3")
+set(RDNA3_FATTN_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/fattn-rdna3-instances")
+list(APPEND GGML_SOURCES_ROCM "${RDNA3_FATTN_DIR}/dispatch.cu")
+foreach(DKQ IN ITEMS 40 64 72 80 96 112 128 192 256 320 512 576)
+    set(DV ${DKQ})
+    if (DKQ EQUAL 192)
+        set(DV 128)
+    elseif (DKQ EQUAL 320)
+        set(DV 256)
+    elseif (DKQ EQUAL 576)
+        set(DV 512)
+    endif()
+    foreach(KIND IN ITEMS tile mma)
+        if (KIND STREQUAL mma AND (DKQ EQUAL 40 OR DKQ EQUAL 72 OR DKQ GREATER 256))
+            continue()
+        endif()
+        set(INSTANCE "${RDNA3_FATTN_BUILD_DIR}/${KIND}-${DKQ}-${DV}.cu")
+        configure_file("${RDNA3_FATTN_DIR}/${KIND}.cu.in" "${INSTANCE}" @ONLY)
+        list(APPEND GGML_SOURCES_ROCM "${INSTANCE}")
+    endforeach()
+endforeach()
 
 ggml_add_backend_library(ggml-hip
                          ${GGML_HEADERS_ROCM}
                          ${GGML_SOURCES_ROCM}
                         )
+
+target_include_directories(ggml-hip PRIVATE "${RDNA3_FATTN_DIR}")
 
 if (LLAMA_MOE_MEASURE)
     set_property(SOURCE ../ggml-cuda/ggml-cuda.cu moe-cache.cu APPEND PROPERTY COMPILE_DEFINITIONS LLAMA_MOE_MEASURE)

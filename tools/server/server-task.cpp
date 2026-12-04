@@ -1024,6 +1024,10 @@ json server_task_result_cmpl_final::to_json_anthropic() {
         }}
     };
 
+    if (stats.is_set()) {
+        res["timings"] = stats.to_json();
+    }
+
     return res;
 }
 
@@ -1204,6 +1208,10 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
             }}
         }}
     });
+
+    if (stats.is_set()) {
+        events.back().at("data")["timings"] = stats.to_json();
+    }
 
     events.push_back({
         {"event", "message_stop"},
@@ -1575,11 +1583,17 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
 }
 
 json server_task_result_cmpl_partial::to_json_oaicompat_asr() {
-    json event = json {
-        {"type", "transcript.text.delta"},
-        {"delta", content.text},
-    };
-    return event;
+    // only the parsed content is the transcript, e.g. the "language XXX" prefix of Qwen3-ASR is reasoning
+    json events = json::array();
+    for (const auto & diff : oaicompat_msg_diffs) {
+        if (!diff.content_delta.empty()) {
+            events.push_back({
+                {"type", "transcript.text.delta"},
+                {"delta", diff.content_delta},
+            });
+        }
+    }
+    return events;
 }
 
 json server_task_result_cmpl_partial::to_json_anthropic() {
@@ -1761,7 +1775,7 @@ json server_task_result_rerank::to_json() {
 //
 json server_task_result_realtime::to_json() {
     return json {
-        {"text",          text},
+        {"text",          content.text},
         {"n_samples",     audio.size()},
         {"response_done", response_done},
         {"cancelled",     cancelled},
@@ -1998,361 +2012,4 @@ json server_task_result_get_lora::to_json() {
 
 json server_task_result_apply_lora::to_json() {
     return json {{ "success", true }};
-}
-
-//
-// server_prompt_cache
-//
-size_t server_prompt_cache::size() const {
-    size_t res = 0;
-
-    for (const auto & state : states) {
-        res += state.size();
-    }
-
-    return res;
-}
-
-size_t server_prompt_cache::n_tokens() const {
-    size_t res = 0;
-
-    for (const auto & state : states) {
-        res += state.prompt.n_tokens();
-    }
-
-    return res;
-}
-
-server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
-    if (!ram_enabled) {
-        return nullptr;
-    }
-    // first check if the current state is contained fully in the cache
-    for (auto it = states.begin(); it != states.end(); ++it) {
-        const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
-
-        if (cur_lcp_len == (int) prompt.tokens.size()) {
-            SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
-            return nullptr;
-        }
-    }
-
-    // calculate checkpoints size to see if it will fit with the prompt
-    size_t checkpoints_size = 0;
-    for (const auto & ckpt : prompt.checkpoints) {
-        checkpoints_size += ckpt->size();
-    }
-
-    const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
-
-    // skip over-limit entries to avoid disturbing the cache
-    if (limit_size > 0 && state_size_new > limit_size) {
-        SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
-                state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
-        return nullptr;
-    }
-
-    // remove any cached prompts that are fully contained in the current prompt
-    for (auto it = states.begin(); it != states.end();) {
-        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
-
-        if (len == (int) it->prompt.tokens.size()) {
-            SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
-
-            if (ssd) {
-                ssd->save(*it);
-            }
-            it = states.erase(it);
-        } else {
-            ++it;
-        }
-    }
-
-    if (limit_size > 0) {
-        // make room before allocating the new vectors to avoid breaching the limit
-        while (!states.empty() && size() + state_size_new > limit_size) {
-            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().size() / (1024.0 * 1024.0));
-
-            if (ssd) {
-                ssd->save(states.front());
-            }
-            states.pop_front();
-        }
-    }
-
-    common_state_data state_data_tgt;
-    common_state_data state_data_dft;
-
-    // check if we can allocate enough memory for the new state
-    try {
-        state_data_tgt.resize(state_size_tgt);
-        state_data_dft.resize(state_size_dft);
-    } catch (const std::bad_alloc & e) {
-        SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
-
-        limit_size = std::max<size_t>(1, 0.4*size());
-
-        SRV_WRN(" - cache size limit reduced to %.3f MiB\n", limit_size / (1024.0 * 1024.0));
-
-        update();
-
-        return nullptr;
-    }
-
-    states.push_back({
-        /*.prompt =*/ {
-            /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
-        },
-        /*.data   =*/ {
-            /*.main =*/ std::move(state_data_tgt),
-            /*.drft =*/ std::move(state_data_dft),
-        },
-    });
-
-    return &states.back();
-}
-
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
-    // baseline: the prompt already in the active slot
-    const int lcp_base = static_cast<int>(prompt.tokens.get_common_prefix(tokens_new));
-
-    // the new prompt extends the current prompt: the slot can be reused as-is
-    const bool is_continuation = (lcp_base == static_cast<int>(prompt.tokens.size()));
-
-    // best RAM candidate by common prefix length
-    int lcp_ram = -1;
-    auto it_ram_best = states.end();
-    for (auto it = states.begin(); it != states.end(); ++it) {
-        const int lcp_cur = static_cast<int>(it->prompt.tokens.get_common_prefix(tokens_new));
-        const float f_keep_cur = static_cast<float>(lcp_cur) / static_cast<float>(it->prompt.tokens.size());
-
-        // don't trash large prompts
-        if (f_keep_cur < 0.25f) {
-            continue;
-        }
-
-        if (lcp_cur > lcp_ram) {
-            lcp_ram = lcp_cur;
-            it_ram_best = it;
-        }
-    }
-
-    // best SSD candidate by common prefix length, using only the in-RAM token index
-    int lcp_ssd = -1;
-    const server_prompt_cache_ssd::entry * it_ssd_best = nullptr;
-    if (ssd) {
-        it_ssd_best = ssd->find_best(tokens_new, lcp_ssd);
-    }
-
-    SRV_TRC(" - prompt selection: base lcp = %d, ram lcp = %d, ssd lcp = %d\n", lcp_base, lcp_ram, lcp_ssd);
-
-    // the active slot is the best candidate
-    if (lcp_base >= lcp_ram && lcp_base >= lcp_ssd) {
-        if (is_continuation) {
-            // new prompt extends the current prompt: keep the slot, no snapshot
-            return true;
-        }
-
-        // the current prompt is being replaced: save it for later restore
-        save_state(prompt, ctx_tgt, ctx_dft, id_slot);
-        return true;
-    }
-
-    // a better RAM/SSD candidate exists: save the current state, then restore
-    save_state(prompt, ctx_tgt, ctx_dft, id_slot);
-
-    // re-evaluate after the save, it may have evicted entries to SSD
-    lcp_ram = -1;
-    it_ram_best = states.end();
-    for (auto it = states.begin(); it != states.end(); ++it) {
-        const int lcp_cur = static_cast<int>(it->prompt.tokens.get_common_prefix(tokens_new));
-        const float f_keep_cur = static_cast<float>(lcp_cur) / static_cast<float>(it->prompt.tokens.size());
-        if (f_keep_cur < 0.25f) {
-            continue;
-        }
-        if (lcp_cur > lcp_ram) {
-            lcp_ram = lcp_cur;
-            it_ram_best = it;
-        }
-    }
-    lcp_ssd = -1;
-    it_ssd_best = nullptr;
-    if (ssd) {
-        it_ssd_best = ssd->find_best(tokens_new, lcp_ssd);
-    }
-
-    // the save may have evicted the only candidate (to a full SSD, or a failed write):
-    // keep the active slot as the fallback and let the normal prefill path run
-    if (lcp_ram < 0 && lcp_ssd < 0) {
-        SRV_WRN("%s", " - no cache candidate left after saving the slot, keeping the active slot\n");
-        return true;
-    }
-
-    // pick the candidate that reuses the most tokens
-    if (lcp_ssd > lcp_ram) {
-        SRV_INF(" - restoring prompt from SSD cache, lcp = %d\n", lcp_ssd);
-        if (!ssd->load(*it_ssd_best, prompt, ctx_tgt, ctx_dft, id_slot)) {
-            return false;
-        }
-        SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
-        if (lcp_ssd == (int) prompt.tokens.size()) {
-            SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
-        }
-        return true;
-    }
-
-    SRV_TRC(" - restoring prompt from RAM cache, lcp = %d\n", lcp_ram);
-
-    auto & best = *it_ram_best;
-
-    {
-        auto & data = best.data.main;
-        const size_t size = data.size();
-        const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
-        if (n != size) {
-            SRV_ERR("failed to restore state with size %zu\n", size);
-            return false;
-        }
-        data.clear();
-        data.shrink_to_fit();
-    }
-
-    {
-        auto & data = best.data.drft;
-        if (!data.empty()) {
-            GGML_ASSERT(ctx_dft);
-            const size_t size = data.size();
-            const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
-            if (n != size) {
-                SRV_WRN("failed to restore state with size %zu\n", size);
-                return false;
-            }
-            data.clear();
-            data.shrink_to_fit();
-        }
-    }
-
-    SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
-    if (lcp_ram == (int) best.prompt.tokens.size()) {
-        SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
-    }
-    prompt = std::move(best.prompt);
-    states.erase(it_ram_best);
-
-    return true;
-}
-
-bool server_prompt_cache::is_in_cache(const server_prompt & prompt) const {
-    for (const auto & state : states) {
-        if (static_cast<int>(state.prompt.tokens.get_common_prefix(prompt.tokens)) == static_cast<int>(prompt.tokens.size())) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool server_prompt_cache::save_state(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
-    if (prompt.tokens.size() == 0) {
-        return false;
-    }
-
-    // the prompt is already in the RAM cache, it reaches SSD on eviction
-    if (is_in_cache(prompt)) {
-        return true;
-    }
-    if (ssd && ssd->is_saved(prompt)) {
-        return true;
-    }
-
-    const size_t cur_size_tgt =           get_state_size(ctx_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE);
-    const size_t cur_size_dft = ctx_dft ? get_state_size(ctx_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
-
-    if (cur_size_tgt == 0 || (ctx_dft && cur_size_dft == 0)) {
-        SRV_ERR("%s", "failed to determine sequence state size\n");
-        return false;
-    }
-
-    auto read_data = [&](server_prompt_data & data) {
-        if (get_state_data(ctx_tgt, data.main.data(), cur_size_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) != cur_size_tgt ||
-                (ctx_dft && get_state_data(ctx_dft, data.drft.data(), cur_size_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) != cur_size_dft)) {
-            SRV_ERR("%s", "failed to capture prompt cache state\n");
-            return false;
-        }
-        return true;
-    };
-
-    auto * cur = alloc(prompt, cur_size_tgt, cur_size_dft);
-    if (cur == nullptr) {
-        // the state does not fit in the RAM tier: save it directly to SSD
-        if (ssd) {
-            if (ssd->is_streaming()) {
-                return ssd->save_context(prompt, ctx_tgt, ctx_dft, id_slot);
-            }
-            try {
-                server_prompt_cache_state state;
-                state.prompt = prompt.clone();
-                state.data.main.resize(cur_size_tgt);
-                state.data.drft.resize(cur_size_dft);
-                if (!read_data(state.data)) {
-                    return false;
-                }
-                if (!ssd->save(state)) {
-                    return false;
-                }
-                prompt.ssd_snapshot_id = state.prompt.ssd_snapshot_id;
-                return true;
-            } catch (const std::bad_alloc & e) {
-                SRV_ERR("failed to allocate memory for SSD prompt cache state: %s\n", e.what());
-                return false;
-            }
-        }
-        return false;
-    }
-
-    if (!read_data(cur->data)) {
-        states.pop_back();
-        return false;
-    }
-    return true;
-}
-
-void server_prompt_cache::update() {
-    if (limit_size > 0) {
-        while (!states.empty() && size() > limit_size) {
-            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
-
-            if (ssd) {
-                ssd->save(states.front());
-            }
-            states.pop_front();
-        }
-    }
-
-    // average size per token
-    const float size_per_token = std::max<float>(1.0f, float(size()) / (std::max<size_t>(1, n_tokens())));
-
-    // dynamically increase the token limit if it can fit in the memory limit
-    const size_t limit_tokens_cur = limit_size > 0 ? std::max<size_t>(limit_tokens, limit_size/size_per_token) : limit_tokens;
-
-    if (limit_tokens > 0) {
-        while (!states.empty() && n_tokens() > limit_tokens_cur) {
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
-
-            if (ssd) {
-                ssd->save(states.front());
-            }
-            states.pop_front();
-        }
-    }
-
-    SRV_TRC(" - cache state: %zu prompts, %.3f MiB (limits: %.3f MiB, %zu tokens, %zu est)\n",
-            states.size(), size() / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), limit_tokens, limit_tokens_cur);
-
-    for (const auto & state : states) {
-        SRV_TRC("   - prompt %p: %7d tokens, checkpoints: %2zu, %9.3f MiB\n",
-                (const void *)&state, state.prompt.n_tokens(), state.prompt.checkpoints.size(), state.size() / (1024.0 * 1024.0));
-    }
 }

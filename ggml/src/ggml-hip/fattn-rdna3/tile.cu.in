@@ -1,0 +1,6 @@
+// Built separately per head shape to keep hipcc memory bounded.
+#include "fattn-tile.cuh"
+
+namespace ggml::hip_rdna3_fattn {
+DECL_FATTN_TILE_CASE(@DKQ@, @DV@);
+} // namespace ggml::hip_rdna3_fattn

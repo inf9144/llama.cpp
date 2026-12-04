@@ -16,8 +16,8 @@ from rocm_build import ROOT, SDK, build_lock, rocm_env
 from rollback_ab import SLOT, encode, launcher, prepare_request
 
 runner = diag.runner
-BASELINE = "8e4537c9713a05d2a131300fa8485964e7013f38"
-UPSTREAM = "0a94a3f289687883617b9a2abbc7e0ade2d6b6c4"
+BASELINE = "090b6d48c4ab84caca7355d7b1eb3bebf6c48466"
+UPSTREAM = "8b8de44c287ae2390adbb7a6d7e251f514602c43"
 VARIANTS = ("baseline", "candidate")
 
 
@@ -50,7 +50,7 @@ def summarize(pairs, phase):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rocm", type=Path, default=SDK)
-    parser.add_argument("--build-dir", type=Path, default=ROOT / "build-rocm-upstream-ab")
+    parser.add_argument("--build-dir", type=Path, default=ROOT / "build-rocm-upstream-ab-20261204")
     parser.add_argument("--jobs", type=int, default=28)
     parser.add_argument("--pairs", type=int, default=2, help="Gerade Anzahl A/B-Paare pro Fall")
     parser.add_argument("--case", choices=("both", "short", "long"), default="both")
