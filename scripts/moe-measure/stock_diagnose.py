@@ -16,8 +16,7 @@ import completion_diagnose as diag
 from gdn_ab import git
 from prefill_diagnose import FUSION_FLAG, load_replay
 from rocm_build import ROOT, SDK, build_lock, build_targets, rocm_env
-from upstream_ab import UPSTREAM
-
+UPSTREAM = "8b8de44c287ae2390adbb7a6d7e251f514602c43"
 CASES = ('stock', 'baseline', 'candidate')
 TIMEOUT_SECONDS = 180
 runner = diag.runner

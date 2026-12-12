@@ -31,7 +31,7 @@ def rocm_env(sdk):
                     str(sdk / "lib"), str(sdk / "lib64"), os.environ.get("LD_LIBRARY_PATH")))))
 
 
-def build_targets(source, build, env, jobs, measure, targets, *, extra=()):
+def build_targets(source, build, env, jobs, measure, targets, *, extra=(), log=None):
     if jobs < 1:
         raise ValueError("--jobs muss positiv sein")
     sdk = Path(env["ROCM_PATH"])
@@ -57,6 +57,17 @@ def build_targets(source, build, env, jobs, measure, targets, *, extra=()):
         if not cache.is_file():
             command.extend(["-G", "Ninja"])
         print(f"Baue {' '.join(targets)} in {build} mit {sdk} und -j{jobs}", flush=True)
-        subprocess.run(command, cwd=ROOT, env=env, check=True)
-        subprocess.run(["cmake", "--build", str(build), "--target", *targets, f"-j{jobs}"],
-                       cwd=ROOT, env=env, check=True)
+        compile_command = ["cmake", "--build", str(build), "--target", *targets, f"-j{jobs}"]
+        for args in (command, compile_command):
+            if log is None:
+                subprocess.run(args, cwd=ROOT, env=env, check=True)
+            else:
+                with log.open("a", encoding="utf-8") as output, subprocess.Popen(
+                    args, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, errors="replace",
+                ) as process:
+                    for line in process.stdout:
+                        print(line, end="", flush=True)
+                        output.write(line)
+                    if process.wait():
+                        raise subprocess.CalledProcessError(process.returncode, args)

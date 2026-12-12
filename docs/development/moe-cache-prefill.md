@@ -1914,3 +1914,15 @@ and python3 scripts/moe-measure/rollback_ab.py --jobs 28
 The runner builds the two fixed revisions against ROCm 10.1 in a separate worktree. It uses the manufacturer sampling preset and tests 15600/11300 MiB and 7800/5650 MiB with fresh servers. One unscored prefill creates a temporary slot snapshot that includes target and draft state. Each measured server restores that same snapshot and must reuse at least 95% of its tokens. The default repeats the existing technical prompt to exercise long-context bookkeeping. Use `--request path/to/long-chat.json --repeat-prefix 1` for a recorded chat request. Increase `--pairs` for alternating repeat runs.
 
 The report compares only equal completions, prompt reuse and Verify counters within each cache budget. Benchmark builds time the target and draft trim calls after Verify. Decode throughput includes the later graph input and QSA layout work. The handoff contains the summaries and server logs. The temporary snapshot is stored separately and removed after the run.
+
+### Upstream merge check
+
+Run on the merge branch with the existing `moe-server-reference.fish` and `moe-first-request.json`. Port 8080 must be free.
+
+```fish
+python3 scripts/moe-measure/upstream_ab.py --rocm "$ROCM_PATH" --jobs 28
+```
+
+The runner uses the tested 15600/10800 MiB cache budget for both builds. It measures two pairs in alternating order with production sampling and DFlash2, once with cold and warm expert caches and once with a restored long prefix. It creates the long prefix once and restores the same slot in each run. Each variant also answers a short greedy task with a known result.
+
+The handoff keeps the timings, draft counts, actual responses and runtime logs. The report marks changes in the generated work and flags a throughput loss above 10% in both pairs. Inspect the responses and draft acceptance before approving the merge.

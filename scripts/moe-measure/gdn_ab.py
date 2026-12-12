@@ -23,7 +23,7 @@ def git(directory, *args):
     return subprocess.check_output(["git", "-C", str(directory), *args], text=True).strip()
 
 
-def build_pair(directory, env, jobs, *, revisions=REVISIONS, extra=(), reuse_baseline=False):
+def build_pair(directory, env, jobs, *, revisions=REVISIONS, extra=(), reuse_baseline=False, build_log=None):
     source = directory / "source"
     build = directory / "build"
     snapshots = directory / "runtimes"
@@ -74,7 +74,7 @@ def build_pair(directory, env, jobs, *, revisions=REVISIONS, extra=(), reuse_bas
             build_targets(source, build, env, jobs, False, ("llama-server",), extra=(
                 "-DLLAMA_BUILD_TOOLS=ON", "-DLLAMA_BUILD_SERVER=ON", "-DLLAMA_BUILD_TESTS=OFF",
                 "-DLLAMA_BUILD_UI=OFF", "-DLLAMA_USE_PREBUILT_UI=OFF", *extra,
-            ))
+            ), log=build_log)
             shutil.copytree(build / "bin", staging / variant, symlinks=True)
         check_snapshot(staging)
         runner.json_write(staging / "pair.json", manifest)

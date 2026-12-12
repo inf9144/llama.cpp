@@ -4,6 +4,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import statistics
@@ -11,13 +12,13 @@ import subprocess
 import tempfile
 
 import completion_diagnose as diag
-from gdn_ab import build_pair, git, workload
+from gdn_ab import build_pair, git
 from rocm_build import ROOT, SDK, build_lock, rocm_env
 from rollback_ab import SLOT, encode, launcher, prepare_request
 
 runner = diag.runner
 BASELINE = "090b6d48c4ab84caca7355d7b1eb3bebf6c48466"
-UPSTREAM = "8b8de44c287ae2390adbb7a6d7e251f514602c43"
+UPSTREAM = "e73bdeb3436c60a96ed02f8649078298ee5deea1"
 VARIANTS = ("baseline", "candidate")
 
 
@@ -25,26 +26,45 @@ def summarize(pairs, phase):
     rows = [[pair[variant][phase] for variant in VARIANTS] for pair in pairs]
 
     def signature(result):
-        return (*workload(result), result["timings"]["cache_n"], result["timings"]["prompt_n"])
+        t = result["timings"]
+        return (result["content_sha256"], result["usage"]["prompt_tokens"], result["usage"]["completion_tokens"],
+                t["cache_n"], t["prompt_n"], t["draft_n"], t["draft_n_accepted"])
 
-    if len({signature(r) for row in rows for r in row}) != 1:
-        raise ValueError(f"{phase}: Ausgabe, Prompt-Reuse oder DFlash-Zähler unterscheiden sich")
+    def compare(values):
+        if any(not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0
+               for row in values for value in row):
+            raise ValueError(f"{phase}: ungültiger Messwert")
+        return {
+            "median": {variant: statistics.median(row[i] for row in values) for i, variant in enumerate(VARIANTS)},
+            "paired_delta_pct": [100*(b/a - 1) for a, b in values],
+        }
 
-    summary = {}
+    summary = {"same_workload": len({signature(r) for row in rows for r in row}) == 1}
     for key in ("prompt_ms", "predicted_ms", "request_wall_s"):
-        times = [[r["request_wall_s"] if key == "request_wall_s" else r["timings"][key] for r in row] for row in rows]
-        if any(t <= 0 for row in times for t in row):
-            raise ValueError(f"{phase}: fehlende Messzeit für {key}")
-        summary[key] = {
-            "median": {variant: statistics.median(row[i] for row in times) for i, variant in enumerate(VARIANTS)},
-            "paired_delta_pct": [100*(b/a - 1) for a, b in times],
-        }
+        summary[key] = compare([[r[key] if key in r else r["timings"][key] for r in row] for row in rows])
     for kind in ("prefill", "decode"):
-        summary[f"{kind}_tps"] = {
-            variant: statistics.median(runner.rate(row[i], kind) for row in rows)
-            for i, variant in enumerate(VARIANTS)
-        }
+        summary[f"{kind}_tps"] = compare([[runner.rate(r, kind) for r in row] for row in rows])
     return summary
+
+
+def check_answer(folder, timeout):
+    request = {
+        **runner.MANUFACTURER_SAMPLING,
+        "messages": [{"role": "user", "content": "There are four boxes of seven screws each. "
+                      "Three screws are removed in total. How many screws are left? "
+                      'Return only a JSON object with the key "remaining" and an integer value.'}],
+        "chat_template_kwargs": {"enable_thinking": False},
+        "seed": 42, "temperature": 0.0, "max_tokens": 64, "cache_prompt": False, "stream": False,
+    }
+    runner.send_request(encode(request), folder, timeout)
+    data = json.loads((folder / "response.json").read_text())
+    answer = (data["choices"][0]["message"].get("content") or "").strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", answer, re.S | re.I)
+    try:
+        value = json.loads(fenced[1] if fenced else answer)
+    except ValueError:
+        return False
+    return isinstance(value, dict) and value == {"remaining": 25} and type(value["remaining"]) is int
 
 
 def main():
@@ -59,7 +79,7 @@ def main():
     parser.add_argument("--long-request", type=Path, help="Optionaler langer Chat-Request statt synthetischer Wiederholung")
     parser.add_argument("--repeat-prefix", type=int, help="Wiederholungen für langen Kontext (Standard 36, mit --long-request 1)")
     parser.add_argument("--min-context", type=int, default=98304)
-    parser.add_argument("--cache-mib", default="15600,11300")
+    parser.add_argument("--cache-mib", default="15600,10800")
     parser.add_argument("--request-timeout", type=int, default=1800)
     args = parser.parse_args()
     if (args.pairs < 2 or args.pairs % 2 or args.jobs < 1 or args.min_context < 1 or args.request_timeout < 1 or
@@ -71,6 +91,11 @@ def main():
 
     cases = ("short", "long") if args.case == "both" else (args.case,)
     budget = tuple(map(int, args.cache_mib.split(",")))
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    out = ROOT / "results" / f"upstream-ab-{stamp}"
+    out.mkdir(parents=True)
+    report: dict = dict(complete=False, upstream=UPSTREAM, cache_mib=budget, pairs={}, summary={},
+                        answer_check={}, review=[])
     try:
         source = args.launcher.read_text()
         requests = {}
@@ -80,32 +105,26 @@ def main():
             repeat = args.repeat_prefix or (1 if args.long_request else 36)
             requests["long"] = prepare_request(args.long_request or args.request, repeat, 256)
         revisions = dict(baseline=BASELINE, candidate=git(ROOT, "rev-parse", "HEAD"))
+        report["revisions"] = revisions
         for ancestor in (BASELINE, UPSTREAM):
             subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", ancestor, revisions["candidate"]],
                            check=True)
         env = rocm_env(args.rocm)
         directory = args.build_dir.resolve()
         with build_lock(directory):
-            binaries, builds = build_pair(directory, env, args.jobs, revisions=revisions, reuse_baseline=True)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        parser.exit(1, f"{error}\n")
+            binaries, builds = build_pair(directory, env, args.jobs, revisions=revisions, reuse_baseline=True,
+                                          build_log=out / "build.log")
+        payloads = {name: encode(req) for name, req in requests.items()}
+        report.update(builds=builds, sdk=env["ROCM_PATH"],
+                      request_sha256={k: hashlib.sha256(v).hexdigest() for k, v in payloads.items()})
 
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    out = ROOT / "results" / f"upstream-ab-{stamp}"
-    out.mkdir(parents=True)
-    payloads = {name: encode(req) for name, req in requests.items()}
-    report: dict = dict(complete=False, revisions=revisions, upstream=UPSTREAM, builds=builds, sdk=env["ROCM_PATH"],
-                        cache_mib=budget, request_sha256={k: hashlib.sha256(v).hexdigest() for k, v in payloads.items()},
-                        pairs={}, summary={}, workload_differences={})
-
-    try:
         with tempfile.TemporaryDirectory(prefix="upstream-ab-slot-", dir=out.parent) as tmp:
             snapshot = Path(tmp)
             launches = {v: out / f"launch-{v}.fish" for v in VARIANTS}
             for v in VARIANTS:
                 launches[v].write_text(launcher(source, binaries[v], budget, snapshot))
 
-            def run(case, variant, folder, *, seed=False):
+            def run(case, variant, folder, *, seed=False, measure=True):
                 with diag.server(ROOT, folder, launches[variant], candidate=True, env=env, note="Upstream merge A/B"):
                     runner.require_runtime_build(json.loads((folder / "props.json").read_text()), builds[variant])
                     if seed:
@@ -128,17 +147,26 @@ def main():
                     results = {}
                     for phase in phases:
                         r = results[phase] = runner.send_request(payloads[case], folder / phase, args.request_timeout,
-                                                                 min_cached_tokens=min_cached, save_response=False)
+                                                                 min_cached_tokens=min_cached, save_response=measure)
                         t = r["timings"]
+                        if not (r["usage"].get("completion_tokens", 0) > 0 and
+                                0 <= t.get("draft_n_accepted", -1) <= t.get("draft_n", -1) and t["draft_n"] > 0):
+                            raise ValueError(f"{folder.name}/{phase}: keine Completion oder ungültige DFlash-Zähler")
                         runner.say(f"{folder.name}/{phase}: Prefill {runner.rate(r, 'prefill')} t/s, "
                                    f"Decode {runner.rate(r, 'decode')} t/s, "
                                    f"Cache {t.get('cache_n', 0)}, Draft {t.get('draft_n_accepted')}/{t.get('draft_n')}")
+                    if measure and variant not in report["answer_check"]:
+                        passed = check_answer(folder / "answer-check", args.request_timeout)
+                        report["answer_check"][variant] = passed
+                        runner.say(f"{variant}: Kurzaufgabe {'bestanden' if passed else 'abweichend'}")
+                        if not passed:
+                            report["review"].append(f"{variant}: Kurzaufgabe abweichend")
                     return results
 
             for case in cases:
                 if case == "short":
                     runner.say("Dateicache mit einem Referenzlauf vorwärmen")
-                    run(case, "baseline", out / "prime")
+                    run(case, "baseline", out / "prime", measure=False)
                 else:
                     runner.say("Langen Kontext einmal auf der Baseline aufbauen und Slot 0 speichern")
                     report["long_seed"] = run(case, "baseline", out / "long-seed", seed=True)
@@ -153,26 +181,30 @@ def main():
                         pair[variant] = run(case, variant, out / f"{case}-{i+1:02d}-{variant}")
 
                 for phase in pairs[0]["baseline"]:
-                    try:
-                        metrics = report["summary"][phase] = summarize(pairs, phase)
-                    except (KeyError, TypeError, ValueError) as error:
-                        report["workload_differences"][phase] = str(error)
-                        runner.say(f"{phase}: A/B nicht direkt vergleichbar ({error})")
-                        continue
+                    metrics = report["summary"][phase] = summarize(pairs, phase)
+                    if not metrics["same_workload"]:
+                        runner.say(f"{phase}: Durchsatz mit abweichenden Antworten, Prompt-Reuse oder DFlash-Zählern")
                     for kind in ("prefill", "decode"):
-                        rate = metrics[f"{kind}_tps"]
-                        print(f"{phase} {kind} Median {rate['baseline']:.2f} -> {rate['candidate']:.2f} t/s")
+                        rate = metrics[f"{kind}_tps"]["median"]
+                        delta = metrics[f"{kind}_tps"]["paired_delta_pct"]
+                        print(f"{phase} {kind} Median {rate['baseline']:.2f} -> {rate['candidate']:.2f} t/s, "
+                              f"Paar-Deltas [{min(delta):+.2f}%, {max(delta):+.2f}%]")
+                        if max(delta) < -10 and (kind == "decode" or phase != "restored"):
+                            report["review"].append(f"{phase} {kind}: über 10% langsamer in jedem Paar")
                     for key in ("prompt_ms", "predicted_ms", "request_wall_s"):
                         delta = metrics[key]["paired_delta_pct"]
                         print(f"  {key} {statistics.median(delta):+.2f}% [{min(delta):+.2f}%, {max(delta):+.2f}%]")
 
-        report["complete"] = not report["workload_differences"]
+        report["complete"] = True
+        if report["review"]:
+            for item in report["review"]:
+                runner.say(f"Prüfen: {item}")
     except (Exception, KeyboardInterrupt) as error:
         report["error"] = f"{type(error).__name__} {error}"
         runner.say(report["error"])
     runner.json_write(out / "report.json", report)
     print(f"Handoff-Archiv {runner.archive_suite(out)}")
-    return 0 if report["complete"] else 1
+    return 0 if report["complete"] and not report["review"] else 1
 
 
 if __name__ == "__main__":
