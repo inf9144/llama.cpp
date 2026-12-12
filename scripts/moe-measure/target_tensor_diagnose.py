@@ -120,10 +120,11 @@ def main():
                     raise ValueError(f'Cannot locate the {case} binary in its launcher')
                 launch.write_text(text.replace(invocation, prefix + ' ' + invocation, 1))
                 runner.say(f'{case}: trace the original {len(prompt)}-token prefill with the MoE cache enabled')
-                with diag.server(root, folder, launch, candidate=True, note='Target tensor samples with production placement'):
-                    runner.require_runtime_build(json.loads((folder / 'props.json').read_text()), props['build_info'])
+                session = folder / 'server'
+                with diag.server(root, session, launch, candidate=True, note='Target tensor samples with production placement'):
+                    runner.require_runtime_build(json.loads((session / 'props.json').read_text()), props['build_info'])
                     ready.touch()
-                    data = diag.http(folder, 'first-token', 'completion', request, timeout=180)
+                    data = diag.http(session, 'first-token', 'completion', request, timeout=180)
                     diag.validate_completion(data, prompt, single=True, no_drafts=True)
                     responses[case] = data
                     comparison = diag.compare(previous['replay'][case]['0'], data)
