@@ -47,17 +47,21 @@ class CompletionDiagnoseTests(unittest.TestCase):
             process.wait.assert_called_once_with(timeout=5)
             kill.assert_not_called()
 
-    def run_mocked_suite(self, root, fail=False, different_prompt=False, draft_max=3, unexpected_drafts=False, baseline_reference=None):
+    def run_mocked_suite(self, root, fail=False, different_prompt=False, draft_max=3, unexpected_drafts=False,
+                         baseline_reference=None, candidate_reference=None, cache_mib=None):
         for case in diagnose.CASES:
             binary = root / diagnose.runner.BINARIES[case][0]
             binary.parent.mkdir(parents=True)
             binary.write_bytes(case.encode())
         extra = []
-        if baseline_reference is not None:
-            binary = baseline_reference if baseline_reference.is_absolute() else root / baseline_reference
-            binary.parent.mkdir(parents=True, exist_ok=True)
-            binary.write_bytes(b'corrected-reference')
-            extra = ['--baseline-reference', str(baseline_reference)]
+        for case, override in (('baseline', baseline_reference), ('candidate', candidate_reference)):
+            if override is not None:
+                binary = root / override
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                binary.write_bytes(f'{case}-override'.encode())
+                extra += [f'--{case}-reference', str(override)]
+        if cache_mib is not None:
+            extra += ['--cache-mib', cache_mib]
         (root / 'moe-server-reference.fish').write_text(
             './build-rocm-moe-reference/bin/llama-server --cache-ram 0 '
             '--spec-draft-n-max 3 --moe-cache-mib 15200,9600 --port 8080\n')
@@ -69,7 +73,7 @@ class CompletionDiagnoseTests(unittest.TestCase):
         def fake_server(_root, folder, launcher, candidate):
             folder.mkdir(parents=True)
             sessions.append((folder.parent.name, folder.name, candidate))
-            self.assertIn('--moe-cache-mib 15200,9600', launcher.read_text())
+            self.assertIn(f'--moe-cache-mib {cache_mib or "15200,9600"}', launcher.read_text())
             self.assertIn(f'--spec-draft-n-max {draft_max}', launcher.read_text())
             yield
 
@@ -114,6 +118,23 @@ class CompletionDiagnoseTests(unittest.TestCase):
             self.assertEqual(status, 0)
             self.assertEqual(report['binaries']['baseline']['binary'], str(binary.resolve()))
             self.assertIn(diagnose.shlex.quote(str(binary)), (root / 'out/baseline.fish').read_text())
+
+    def test_benchmark_pair_and_cache_override_apply_to_both_launchers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            runtimes = Path('build upstream ab/runtimes')
+            baseline = runtimes / 'baseline/llama-server'
+            candidate = root / runtimes / 'candidate/llama-server'
+            status, _, _, report = self.run_mocked_suite(
+                root, draft_max=0, baseline_reference=baseline, candidate_reference=candidate, cache_mib='15600,10800')
+            self.assertEqual(status, 0)
+            self.assertEqual(report['cache_mib_override'], '15600,10800')
+            for case, binary in (('baseline', root / baseline), ('candidate', candidate)):
+                launcher = (root / f'out/{case}.fish').read_text()
+                self.assertEqual(report['binaries'][case]['binary'], str(binary.resolve()))
+                self.assertEqual(report['binaries'][case]['binary_sha256'], diagnose.runner.sha(binary))
+                self.assertIn(diagnose.shlex.quote(str(binary)), launcher)
+                self.assertEqual(launcher.count('--moe-cache-mib 15600,10800'), 1)
 
     def test_suite_replays_the_same_baseline_prefix_on_both_variants(self):
         with tempfile.TemporaryDirectory() as folder:

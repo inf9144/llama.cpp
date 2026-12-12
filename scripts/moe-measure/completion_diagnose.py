@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Compare repeated greedy tokens and fixed-prefix probabilities, baseline/candidate.
 
-Uses the existing reference binaries and cache budgets; --baseline-reference can
-select a corrected baseline without replacing the historical build. Draft maximum 3 is the
-default; 0 checks generation without speculative verify batches. This is a
-numerical diagnostic, not a speed benchmark. No backend or sampler code changes.
+Uses the existing reference binaries and launcher cache budget by default.
+Pass --baseline-reference and --candidate-reference to reuse a benchmark pair,
+and --cache-mib to match its MoE cache budget. Draft maximum 0 checks generation
+without speculative verification. The report compares greedy tokens and their
+top log probabilities.
 """
 from __future__ import annotations
 
@@ -100,7 +101,8 @@ def compare(a: dict, b: dict) -> dict:
     return result
 
 
-def launch_text(source: str, binary: Path, draft_max: int = 3, production_controls: bool = False) -> str:
+def launch_text(source: str, binary: Path, draft_max: int = 3, production_controls: bool = False, *,
+                cache_mib: str | None = None) -> str:
     if draft_max not in (0, 3):
         raise ValueError('Draft maximum must be 0 or 3 for this diagnostic')
     if re.search(r'--cache-ssd(?:-\S+)?', source) or '--cache-ram 0' not in source:
@@ -115,9 +117,14 @@ def launch_text(source: str, binary: Path, draft_max: int = 3, production_contro
     text, n = re.subn(r'(--spec-draft-n-max\s+)\d+', lambda m: m[1] + str(draft_max), text)
     if n != 1:
         raise ValueError('Draft maximum is not unique in the existing template')
-    values = re.findall(r'--moe-cache-mib\s+([0-9]+(?:,[0-9]+)*)(?=\s|$)', text)
-    if len(values) != 1 or not any(int(v) > 0 for v in values[0].split(',')):
+    values = list(re.finditer(r'--moe-cache-mib\s+([0-9]+(?:,[0-9]+)*)(?=\s|$)', text))
+    if len(values) != 1 or not any(int(v) > 0 for v in values[0][1].split(',')):
         raise ValueError('Expected one positive MoE cache budget in the existing template')
+    if cache_mib is not None:
+        if not re.fullmatch(r'[1-9]\d*,[1-9]\d*', cache_mib):
+            raise ValueError('Expected two positive MiB budgets for --cache-mib')
+        start, end = values[0].span(1)
+        text = text[:start] + cache_mib + text[end:]
     return runner.draft_launcher(text, binary, 'probabilistic', 'ROCm0,ROCm1') if production_controls else text
 
 
@@ -142,7 +149,7 @@ def http(folder: Path, name: str, endpoint: str, payload: dict | None = None) ->
 
 @contextlib.contextmanager
 def server(root: Path, folder: Path, launcher: Path, candidate: bool, *, env=None,
-           note='Greedy correctness diagnostic, baseline/candidate, unchanged cache budgets'):
+           note='Greedy correctness diagnostic for baseline and candidate'):
     folder.mkdir(parents=True)
     if runner.port_open():
         raise RuntimeError('Port 8080 is occupied; no unrelated process will be stopped')
@@ -176,15 +183,19 @@ def main() -> int:
     parser.add_argument('--output', type=Path)
     parser.add_argument('--baseline-reference', type=Path,
                         help='Baseline server binary; relative paths are resolved under --repo')
+    parser.add_argument('--candidate-reference', type=Path,
+                        help='Candidate server binary; relative paths are resolved under --repo')
+    parser.add_argument('--cache-mib', metavar='ROCM0,ROCM1',
+                        help='MoE cache budget in MiB for both server runs')
     parser.add_argument('--draft-max', type=int, choices=(0, 3), default=3,
                         help='0 checks single-token target generation; the draft model stays configured')
     parser.add_argument('--production-controls', action='store_true', help='Use probabilistic split drafting and the shared ROCm0 head; requests remain greedy for numerical checks')
     args = parser.parse_args()
     root = args.repo.expanduser().resolve()
     binaries = {case: root / runner.BINARIES[case][0] for case in CASES}
-    if args.baseline_reference is not None:
-        baseline = args.baseline_reference.expanduser()
-        binaries['baseline'] = (baseline if baseline.is_absolute() else root / baseline).resolve()
+    for case, override in (('baseline', args.baseline_reference), ('candidate', args.candidate_reference)):
+        if override is not None:
+            binaries[case] = (root / override.expanduser()).resolve()
     for binary in binaries.values():
         if not binary.is_file():
             parser.error(f'Missing reference binary: {binary}')
@@ -207,7 +218,8 @@ def main() -> int:
         provenance[case] = dict(binary=str(binary), binary_sha256=runner.sha(binary),
                                 library_sha256={str(p): runner.sha(p) for p in sorted(libs)})
     report: dict = dict(complete=False, binaries=provenance, draft_max=args.draft_max, production_controls=args.production_controls,
-                        note='Existing baseline/candidate and cache budgets. Plain greedy; no timing conclusions or full-vocabulary logit equivalence.',
+                        cache_mib_override=args.cache_mib,
+                        note='Compares greedy tokens and top log probabilities on shared prefixes.',
                         greedy={}, comparisons={}, replay={})
     prompt = None
     rendered = None
@@ -216,7 +228,8 @@ def main() -> int:
     try:
         for case in CASES:
             launcher = out / (case + '.fish')
-            launcher.write_text(launch_text(source, binaries[case], args.draft_max, args.production_controls))
+            launcher.write_text(launch_text(source, binaries[case], args.draft_max, args.production_controls,
+                                            cache_mib=args.cache_mib))
             launchers[case] = launcher
             folder = out / case / 'greedy'
             runner.say(f'{case}: repeated greedy generation, draft maximum {args.draft_max}')
