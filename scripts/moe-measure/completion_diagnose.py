@@ -135,14 +135,14 @@ def launch_text(source: str, binary: Path, draft_max: int = 3, production_contro
     return runner.draft_launcher(text, binary, 'probabilistic', 'ROCm0,ROCm1') if production_controls else text
 
 
-def http(folder: Path, name: str, endpoint: str, payload: dict | None = None) -> dict:
+def http(folder: Path, name: str, endpoint: str, payload: dict | None = None, *, timeout: int = 900) -> dict:
     if payload is not None:
         runner.json_write(folder / (name + '-request.json'), payload)
     request = urllib.request.Request(f'http://{runner.HOST}:{runner.PORT}/{endpoint}',
                                      data=json.dumps(payload).encode() if payload is not None else None,
                                      headers={'Content-Type': 'application/json'})
     try:
-        with urllib.request.urlopen(request, timeout=900) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read()
     except urllib.error.HTTPError as exc:
         (folder / (name + '-error.txt')).write_bytes(exc.read())
@@ -155,20 +155,21 @@ def http(folder: Path, name: str, endpoint: str, payload: dict | None = None) ->
 
 
 @contextlib.contextmanager
-def server(root: Path, folder: Path, launcher: Path, candidate: bool, *, env=None,
-           note='Greedy correctness diagnostic for baseline and candidate'):
+def server(root: Path, folder: Path, launcher: Path | list[str], candidate: bool, *, env=None,
+           note='Greedy correctness diagnostic for baseline and candidate', phase='mixed-dflash', timeout=900):
     folder.mkdir(parents=True)
     if runner.port_open():
         raise RuntimeError('Port 8080 is occupied; no unrelated process will be stopped')
+    invocation = ['fish', str(launcher)] if isinstance(launcher, Path) else launcher
     cmd = [sys.executable, 'scripts/moe-measure/run.py', '--output', str(folder / 'instrumented'),
-           '--phase', 'mixed-dflash', '--note', note,
-           '--', 'fish', str(launcher)]
+           '--phase', phase, '--note', note,
+           '--', *invocation]
     runner.json_write(folder / 'launch.json', cmd)
     with (folder / 'controller.log').open('wb') as log:
         process = subprocess.Popen(cmd, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         trace = folder / 'instrumented/trace.log'
         try:
-            runner.wait_health(process, 900)
+            runner.wait_health(process, timeout)
             if candidate:
                 runner.require_candidate_scratch(trace)
             http(folder, 'props', 'props')

@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 import prefill_diagnose as prefill
+import stock_diagnose as stock
 
 
 class PrefillDiagnoseTests(unittest.TestCase):
@@ -93,6 +94,68 @@ class PrefillDiagnoseTests(unittest.TestCase):
         (self.source / 'candidate/replay/prefix-1-request.json').write_text(json.dumps(dict(self.request, prompt=[3])))
         with self.assertRaisesRegex(ValueError, 'Source request does not match the frozen prefix'):
             prefill.load_replay(self.source, self.report)
+
+    def test_stock_comparison_builds_only_upstream_and_uses_the_same_shard_path(self):
+        blob = self.root / 'cached-model-blob'
+        blob.touch()
+        model = self.root / 'model IQ3_S-00001-of-00002.gguf'
+        model.symlink_to(blob)
+        builds = dict(baseline='b123-090b6d48c', candidate='b124-fddc375c4', stock=f'b120-{stock.UPSTREAM[:9]}')
+        for case in prefill.diagnose.CASES:
+            path = self.source / case / 'replay/props.json'
+            path.write_text(json.dumps(dict(model_path=str(model), build_info=builds[case])))
+        binary = self.root / 'stock-server'
+        binary.touch()
+        calls = []
+
+        @contextlib.contextmanager
+        def fake_server(root, folder, command, candidate, *, env, note, phase, timeout):
+            case = folder.name
+            self.assertEqual(root, self.root)
+            self.assertFalse(candidate)
+            self.assertEqual(phase, 'mixed')
+            self.assertNotIn('LLAMA_ARG_SPEC_DRAFT_MODEL', env)
+            self.assertEqual(env[prefill.FUSION_FLAG], '0')
+            self.assertTrue(env['LD_LIBRARY_PATH'].startswith(str(Path(command[0]).parent) + os.pathsep))
+            calls.append((case, command[1:]))
+            trace = folder / 'instrumented/trace.log'
+            trace.parent.mkdir(parents=True)
+            (folder / 'props.json').write_text(json.dumps(dict(model_path=str(model), build_info=builds[case])))
+            yield
+            trace.write_text(''.join(f'new prompt, n_ctx_slot = 262144, n_keep = 0, task.n_tokens = {size}\n'
+                                     'cached n_tokens = 0, memory_seq_rm [0, end)\n' for size in (3, 4)))
+
+        def fake_http(folder, name, endpoint, payload, *, timeout):
+            self.assertEqual(endpoint, 'completion')
+            self.assertEqual(payload, self.request if name == 'prefix' else prefill.diagnose.greedy_request(self.prompt, 32, self.seed))
+            data = self.response(20 if folder.name == 'baseline' else 21)
+            data['timings']['prompt_n'] = len(payload['prompt'])
+            return data
+
+        with (
+            mock.patch.object(sys, 'argv', ['stock_diagnose.py', '--source-run', 'prior', '--rocm', '/test/rocm-10.1']),
+            mock.patch.object(stock, 'ROOT', self.root),
+            mock.patch.object(stock, 'build_stock', return_value=binary) as build,
+            mock.patch.object(stock, 'build_id', return_value=builds['stock']),
+            mock.patch.object(stock, 'rocm_env', return_value={'ROCM_PATH': '/test/rocm-10.1', 'LLAMA_ARG_SPEC_DRAFT_MODEL': 'wrong'}),
+            mock.patch.object(stock.runner, 'port_open', return_value=False),
+            mock.patch.object(stock.diag, 'server', fake_server),
+            mock.patch.object(stock.diag, 'http', fake_http),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(stock.main(), 0)
+        build.assert_called_once()
+        self.assertEqual(build.call_args.args[2], 28)
+        self.assertEqual([case for case, _ in calls], list(stock.CASES))
+        flags = calls[0][1]
+        self.assertTrue(all(flags == opts for _, opts in calls))
+        self.assertEqual(flags[flags.index('--model') + 1], str(model))
+        self.assertEqual(flags[flags.index('--spec-type') + 1], 'none')
+        self.assertEqual(flags[flags.index('--moe-cache-mib') + 1], '0')
+        result = json.loads(next(self.root.glob('results/*/report.json')).read_text())
+        self.assertTrue(result['matching_prefill_batches'])
+        self.assertTrue(result['comparisons']['stock-candidate']['prefix']['tokens_equal'])
+        self.assertFalse(result['comparisons']['stock-baseline']['prefix']['tokens_equal'])
 
 
 if __name__ == '__main__':
