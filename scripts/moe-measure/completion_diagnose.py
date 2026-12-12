@@ -30,10 +30,17 @@ runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
 CASES = ('baseline', 'candidate')
+CACHE_BUDGET = re.compile(r'(?<!\S)--moe-cache-mib\s+([0-9]+(?:,[0-9]+)*)(?=\s|$)')
 
 
 def digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def runtime_provenance(binary: Path) -> dict:
+    libs = {p.resolve() for pattern in ('libllama*.so*', 'libggml*.so*') for p in binary.parent.glob(pattern)}
+    return dict(binary=str(binary), binary_sha256=runner.sha(binary),
+                library_sha256={str(p): runner.sha(p) for p in sorted(libs)})
 
 
 def first_difference(a: list, b: list) -> int | None:
@@ -117,7 +124,7 @@ def launch_text(source: str, binary: Path, draft_max: int = 3, production_contro
     text, n = re.subn(r'(--spec-draft-n-max\s+)\d+', lambda m: m[1] + str(draft_max), text)
     if n != 1:
         raise ValueError('Draft maximum is not unique in the existing template')
-    values = list(re.finditer(r'--moe-cache-mib\s+([0-9]+(?:,[0-9]+)*)(?=\s|$)', text))
+    values = list(CACHE_BUDGET.finditer(text))
     if len(values) != 1 or not any(int(v) > 0 for v in values[0][1].split(',')):
         raise ValueError('Expected one positive MoE cache budget in the existing template')
     if cache_mib is not None:
@@ -212,11 +219,7 @@ def main() -> int:
     out = (out if out.is_absolute() else root / out).resolve()
     out.mkdir(parents=True, exist_ok=False)
     runner.json_write(out / 'original-request.json', request)
-    provenance = {}
-    for case, binary in binaries.items():
-        libs = {p.resolve() for pattern in ('libllama*.so*', 'libggml*.so*') for p in binary.parent.glob(pattern)}
-        provenance[case] = dict(binary=str(binary), binary_sha256=runner.sha(binary),
-                                library_sha256={str(p): runner.sha(p) for p in sorted(libs)})
+    provenance = {case: runtime_provenance(binary) for case, binary in binaries.items()}
     report: dict = dict(complete=False, binaries=provenance, draft_max=args.draft_max, production_controls=args.production_controls,
                         cache_mib_override=args.cache_mib,
                         note='Compares greedy tokens and top log probabilities on shared prefixes.',
