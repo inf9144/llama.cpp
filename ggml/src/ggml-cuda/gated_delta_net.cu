@@ -424,6 +424,24 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
     };
 }
 
+#if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
+static int64_t ggml_cuda_gdn_rdna3_chunked_prefix(int device, const ggml_tensor * dst) {
+    const ggml_tensor * v = dst->src[2];
+    const int64_t S_v = v->ne[0];
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (dst->src[6] || !GGML_CUDA_CC_IS_RDNA3_0(cc) || dst->src[3]->ne[0] == S_v || v->ne[3] != 1 ||
+            (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128)) {
+        return 0;
+    }
+
+    const int K = ggml_get_op_params_i32(dst, 0);
+    const int64_t verify_max = std::max<int64_t>(K, ggml_get_op_params_i32(dst, 3));
+    // Keep a sequential tail for rollback and keep verify batches sequential.
+    const int64_t prefix = ((v->ne[2] - std::max(16, K)) / 64) * 64;
+    return v->ne[2] > verify_max && prefix >= 64 ? prefix : 0;
+}
+#endif
+
 bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache) {
     const ggml_tensor * v = dst->src[2];
     if (v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1) {
@@ -433,6 +451,12 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor 
         // replay: with the stores the kernel runs all the tokens of the ubatch
         return cache.in_dst[0] != nullptr;
     }
+#if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
+    // The prologue runs a sequential kernel. Let RDNA3 prefill use the chunked kernel instead.
+    if (ggml_cuda_gdn_rdna3_chunked_prefix(device, dst) != 0) {
+        return false;
+    }
+#endif
     ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
     args.state_out = cache.data;
     return !ggml_cuda_gdn_mma_supported(device, args);
@@ -573,13 +597,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     }
 
 #if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
-    // A fixed sequential tail preserves every rollback snapshot and uses the same prefill math for K=1..16.
-    // Verify batches stay sequential even when a speculator can draft more tokens than the snapshot depth.
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    const int64_t verify_max = std::max<int64_t>(K, ggml_get_op_params_i32(dst, 3));
-    const int64_t prefix = ((n_tokens - std::max(16, K)) / 64) * 64;
-    if (!src_pend && GGML_CUDA_CC_IS_RDNA3_0(cc) && !kda && n_seqs == 1 && n_tokens > verify_max && prefix >= 64 &&
-            (S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128)) {
+    if (const int64_t prefix = ggml_cuda_gdn_rdna3_chunked_prefix(ctx.device, dst)) {
         ggml_cuda_pool_alloc<float> prefix_state(ctx.pool(), S_v * S_v * H);
         bool launched = false;
         if (S_v == 128) {
