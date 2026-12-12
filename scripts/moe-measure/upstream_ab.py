@@ -18,7 +18,7 @@ from rollback_ab import SLOT, encode, launcher, prepare_request
 
 runner = diag.runner
 BASELINE = "090b6d48c4ab84caca7355d7b1eb3bebf6c48466"
-UPSTREAM = "e73bdeb3436c60a96ed02f8649078298ee5deea1"
+UPSTREAM = "b7eeced21d8310ff20ff920138e25fd64bfa070d"
 VARIANTS = ("baseline", "candidate")
 
 
