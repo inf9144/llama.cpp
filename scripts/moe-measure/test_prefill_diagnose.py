@@ -95,6 +95,51 @@ class PrefillDiagnoseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Source request does not match the frozen prefix'):
             prefill.load_replay(self.source, self.report)
 
+    def test_isolates_rolling_mismatch_when_the_frozen_token_matches(self):
+        request = prefill.diagnose.greedy_request(self.prompt, 2, self.seed)
+        (self.source / 'original-request.json').write_text(json.dumps({'seed': self.seed, 'max_tokens': 2}))
+
+        def completion(second_token):
+            return dict(
+                tokens=[10, second_token], timings=dict(prompt_n=len(self.prompt), cache_n=0, draft_n=0),
+                completion_probabilities=[self.response(token)['completion_probabilities'][0]
+                                          for token in (10, second_token)],
+            )
+
+        self.report['replay_comparisons']['1']['tokens_equal'] = True
+        for case, token in (('baseline', 20), ('candidate', 21)):
+            self.report['greedy'][case] = [completion(token), completion(token)]
+            folder = self.source / case / 'greedy'
+            folder.mkdir()
+            (folder / 'repeat-0-request.json').write_text(json.dumps(request))
+        (self.source / 'report.json').write_text(json.dumps(self.report))
+        calls = []
+
+        @contextlib.contextmanager
+        def fake_server(root, folder, launcher, candidate, *, env, note):
+            calls.append((folder.parent.name, folder.name))
+            yield
+
+        def fake_http(folder, name, endpoint, payload):
+            self.assertEqual((name, endpoint, payload), ('decode', 'completion', request))
+            return completion(21 if folder.parent.name == 'moe-cache-off' and folder.name == 'candidate' else 20)
+
+        with (
+            mock.patch.object(sys, 'argv', ['prefill_diagnose.py', '--repo', str(self.root), '--source-run', 'prior', '--output', 'out']),
+            mock.patch.object(prefill.diagnose.runner, 'port_open', return_value=False),
+            mock.patch.object(prefill.diagnose, 'server', fake_server),
+            mock.patch.object(prefill.diagnose, 'http', fake_http),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(prefill.main(), 0)
+        self.assertEqual(calls, [(mode, case) for mode in ('fusion-off', 'moe-cache-off') for case in prefill.diagnose.CASES])
+        report = json.loads((self.root / 'out/report.json').read_text())
+        self.assertTrue(report['rolling_decode'])
+        self.assertEqual(report['position'], 1)
+        self.assertEqual(report['original']['first_different_token'], 1)
+        self.assertTrue(report['modes']['fusion-off']['tokens_equal'])
+        self.assertEqual(report['modes']['moe-cache-off']['first_different_token'], 1)
+
     def test_stock_comparison_builds_only_upstream_and_uses_the_same_shard_path(self):
         blob = self.root / 'cached-model-blob'
         blob.touch()

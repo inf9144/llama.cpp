@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Replay the first fixed-prefix mismatch from a zero-draft completion diagnostic.
+"""Isolate a target mismatch from a zero-draft completion diagnostic.
 
-Run the same one-token request with the original settings, with HIP backend
-fusion disabled, and with the MoE GPU cache disabled. Use the same two runtimes.
+Compare the same request with HIP fusion and the MoE GPU cache disabled in turn.
+When the fixed-prefix replay matches, preserve the original decode history.
 """
 from __future__ import annotations
 
@@ -23,13 +23,29 @@ def load_replay(source: Path, previous: dict) -> tuple[int, dict, dict]:
     if not previous.get('complete') or previous.get('draft_max') != 0:
         raise ValueError('Expected a complete --draft-max 0 diagnostic')
     mismatches = [int(p) for p, comparison in previous['replay_comparisons'].items() if not comparison['tokens_equal']]
-    if not mismatches:
-        raise ValueError('The source run has no fixed-prefix token mismatch')
-    position = min(mismatches)
     tokens = json.loads((source / 'prompt-tokens.json').read_text())
     if diagnose.digest(tokens) != previous['prompt_sha256']:
         raise ValueError('Source prompt digest does not match the previous report')
-    seed = json.loads((source / 'original-request.json').read_text())['seed']
+    original = json.loads((source / 'original-request.json').read_text())
+    seed = original['seed']
+    if not mismatches:
+        # Prefilling a generated prefix can hide a discrepancy seen only with the
+        # original prefill followed by single-token decode steps.
+        old_results = {case: previous['greedy'][case][0] for case in diagnose.CASES}
+        position = diagnose.first_difference(old_results['baseline']['tokens'], old_results['candidate']['tokens'])
+        if position is None:
+            raise ValueError('The source run has no greedy token mismatch')
+        request = diagnose.greedy_request(tokens, original.get('max_tokens', 128), seed)
+        for case, response in old_results.items():
+            path = source / case / 'greedy' / 'repeat-0-request.json'
+            if json.loads(path.read_text()) != request:
+                raise ValueError(f'Source request does not match the original greedy run in {path}')
+            diagnose.validate_completion(response, tokens, no_drafts=True)
+            if response['tokens'] != previous['greedy'][case][1]['tokens']:
+                raise ValueError(f'{case} did not reproduce its token sequence in the source run')
+        return position, request, old_results
+
+    position = min(mismatches)
     prompt = tokens + previous['greedy']['baseline'][0]['tokens'][:position]
     request = diagnose.greedy_request(prompt, 1, seed)
     old_results = {}
@@ -62,6 +78,9 @@ def load_launchers(root: Path, source: Path, previous: dict) -> dict[str, str]:
 
 def summarize(results: dict) -> dict:
     left, right = (results[case] for case in diagnose.CASES)
+    if max(len(left['tokens']), len(right['tokens'])) > 1:
+        first = diagnose.probability_delta(left['completion_probabilities'][0], right['completion_probabilities'][0])
+        return dict(diagnose.compare(left, right), first_token_logprob_delta=first['max_shared_logprob_delta'])
     return dict(diagnose.compare(left, right), baseline_token=left['tokens'][0], candidate_token=right['tokens'][0])
 
 
@@ -69,12 +88,17 @@ def run(root: Path, out: Path, source: Path, previous: dict, position: int, requ
         old_results: dict, launchers: dict[str, str]) -> int:
     runner = diagnose.runner
     out.mkdir(parents=True, exist_ok=False)
+    rolling = request['n_predict'] > 1
     report: dict = dict(complete=False, source_run=str(source), position=position,
                         prompt_tokens=len(request['prompt']), prompt_sha256=diagnose.digest(request['prompt']),
-                        binaries=previous['binaries'], original=summarize(old_results), modes={})
-    default_results = {}
+                        binaries=previous['binaries'], original=summarize(old_results), rolling_decode=rolling, modes={})
+    default_results = old_results
+    phase = 'rolling decode' if rolling else f'prefix replay at {position}'
+    if rolling:
+        # The source contains two matching repeats per build with these runtimes.
+        runner.say(f'Source decode: first difference={position}, reusing original A/B as control')
     try:
-        for mode in MODES:
+        for mode in MODES[1:] if rolling else MODES:
             cache_enabled = mode != 'moe-cache-off'
             env = dict(os.environ, **{FUSION_FLAG: str(int(mode == 'fusion-off'))})
             results = {}
@@ -83,11 +107,11 @@ def run(root: Path, out: Path, source: Path, previous: dict, position: int, requ
                 if not cache_enabled:
                     text = diagnose.CACHE_BUDGET.sub('--moe-cache-mib 0,0', text)
                 launcher.write_text(text)
-                runner.say(f'{mode}/{case}: replay at {position}, {len(request["prompt"])} prompt tokens')
+                runner.say(f'{mode}/{case}: {phase}, {len(request["prompt"])} prompt tokens')
                 with diagnose.server(root, out / mode / case, launcher, case == 'candidate' and cache_enabled,
-                                     env=env, note=f'{mode} prefill replay; {FUSION_FLAG}={env[FUSION_FLAG]}'):
-                    data = diagnose.http(out / mode / case, 'prefix', 'completion', request)
-                    diagnose.validate_completion(data, request['prompt'], single=True)
+                                     env=env, note=f'{mode} {phase}, {FUSION_FLAG}={env[FUSION_FLAG]}'):
+                    data = diagnose.http(out / mode / case, 'decode' if rolling else 'prefix', 'completion', request)
+                    diagnose.validate_completion(data, request['prompt'], single=not rolling, no_drafts=True)
                     results[case] = data
             comparison = summarize(results)
             if mode == 'default':
@@ -95,8 +119,13 @@ def run(root: Path, out: Path, source: Path, previous: dict, position: int, requ
             reference = old_results if mode == 'default' else default_results
             comparison['vs_reference'] = {case: diagnose.compare(reference[case], results[case]) for case in diagnose.CASES}
             report['modes'][mode] = comparison
-            runner.say(f'{mode}: tokens {comparison["baseline_token"]}/{comparison["candidate_token"]}, '
-                       f'max shared logprob delta={comparison["max_shared_logprob_delta"]}')
+            if rolling:
+                runner.say(f'{mode}: first difference={comparison["first_different_token"]}, '
+                           f'first-token logprob delta={comparison["first_token_logprob_delta"]}, '
+                           f'max shared logprob delta={comparison["max_shared_logprob_delta"]}')
+            else:
+                runner.say(f'{mode}: tokens {comparison["baseline_token"]}/{comparison["candidate_token"]}, '
+                           f'max shared logprob delta={comparison["max_shared_logprob_delta"]}')
         report['complete'] = True
     except (Exception, KeyboardInterrupt) as exc:
         report['failure'] = f'{type(exc).__name__}: {exc}'
