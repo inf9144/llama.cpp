@@ -2,6 +2,7 @@
 #include "convert.cuh"
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 template <int block_size, bool do_multiply = false, bool do_add = false>
 static __global__ void norm_f32(const float * x,
@@ -639,7 +640,7 @@ static void rms_norm_f32_dispatch(
             && ggml_cuda_is_aligned(add_t, 4*sizeof(T_add));
     }
 
-    if constexpr (!do_add) {
+    if constexpr (std::is_same_v<T, float> && !do_add) {
         if (vec && ggml_nrows(x_t) >= 4096 && rms_norm_rows_shape(x_t, mul_t, dst)) {
             rms_norm_rows_launch<do_multiply, do_scale, false>(x_t, mul_t, nullptr, dst, eps, scale_out, stream);
             return;

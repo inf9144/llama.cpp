@@ -1,4 +1,5 @@
 #include "../ggml-cuda/moe.cuh"
+#include "../ggml-cuda/graph.cuh"
 #include "../ggml-backend-impl.h"
 
 #include <atomic>

@@ -1759,7 +1759,7 @@ bool ggml_cuda_mul_mat_vec_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor *
     const int k = input->ne[0], cols = input->ne[1];
     const int padded = GGML_PAD(k, MATRIX_ROW_PADDING);
     ggml_cuda_pool_alloc<block_q8_1> quantized(ctx.pool(), size_t(cols)*padded/QK8_1);
-    quantize_row_q8_1_cuda((const float *) input->data, nullptr, quantized.get(), GGML_TYPE_Q6_K,
+    quantize_row_q8_1_cuda(input->data, input->type, quantized.get(),
             k, k, k*cols, k*cols, padded, cols, 1, 1, ctx.stream());
     const auto launch = [&](auto columns) {
         constexpr int ncols = decltype(columns)::value;
