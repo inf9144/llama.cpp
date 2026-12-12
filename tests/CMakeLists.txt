@@ -244,6 +244,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_test(test-llama-archs NAME test-dflash-device-inputs ARGS --test-dflash-device-inputs -s 42)
     llama_test(test-llama-archs NAME test-dflash-vision ARGS --test-dflash-vision -s 42)
     llama_test(test-llama-archs NAME test-qwen4exp-qsa-equivalence ARGS --test-qsa-sparse -s 42)
+    # This oracle substitutes sparse attention at a full-width QSA mask.
+    set_tests_properties(test-qwen4exp-qsa-equivalence PROPERTIES ENVIRONMENT "LLAMA_KV_ROWS_DISABLE=1")
     llama_test(test-llama-archs NAME test-kq-derived ARGS --test-kq-derived -s 42)
     llama_test(test-llama-archs NAME test-dflash-tail ARGS --test-dflash-tail -s 42)
     llama_test(test-llama-archs NAME test-dflash-tail-disabled ARGS --test-dflash-tail -s 42)

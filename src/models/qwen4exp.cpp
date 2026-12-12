@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstring>
+#include <tuple>
+#include <utility>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -904,10 +906,17 @@ static ggml_tensor * qsa_top_k_rows(
     return res;
 }
 
+static std::pair<ggml_tensor *, ggml_tensor *> qsa_attn_kv(
+        ggml_context * ctx, ggml_tensor * k, ggml_tensor * v) {
+    const bool v_trans = v->nb[1] > v->nb[2];
+    k = ggml_permute(ctx, k, 0, 2, 1, 3);
+    v = ggml_permute(ctx, v, 0, 2, 1, 3);
+    return { k, v_trans ? ggml_transpose(ctx, v) : v };
+}
+
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
 // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
-// returns the selection mask over the n_kv cells, or with row lists (inp_kpool->n_group > 0) the mask of each row
-// over its group's list, and sets *sel_rows to the lists
+// returns the selection mask over the n_kv cells, compact sparse indices, or a grouped mask with *sel_rows
 ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         const llama_memory_hybrid_idx_context * mctx_hyb,
         llm_graph_input_kpool *                 inp_kpool,
@@ -980,28 +989,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // Probe the actual layer device and cache layout before omitting the dense mask.
     // Other backends cannot silently treat sparse indices as an ordinary attention mask.
     auto * dev = model.dev_layer(il);
-    if (dev && cparams.flash_attn && cparams.offload_kqv && !cparams.training &&
+    const bool device_attn = dev && cparams.flash_attn && cparams.offload_kqv && !cparams.training;
+    const auto cache_on_device = [dev](const ggml_tensor * t) {
+        while (t->view_src) {
+            t = t->view_src;
+        }
+        return t->buffer && ggml_backend_dev_supports_buft(dev, ggml_backend_buffer_get_type(t->buffer));
+    };
+    const auto * attn = mctx_hyb->get_attn();
+
+    if (device_attn &&
             hparams.f_max_alibi_bias == 0.0f && !hparams.attn_soft_cap &&
             std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0) {
-        const auto * attn = mctx_hyb->get_attn();
-        ggml_tensor * k = attn->get_k(ctx0, il);
-        ggml_tensor * v = attn->get_v(ctx0, il);
-        auto cache_on_device = [&](const ggml_tensor * t) {
-            while (t->view_src) {
-                t = t->view_src;
-            }
-            return t->buffer && ggml_backend_dev_supports_buft(dev, ggml_backend_buffer_get_type(t->buffer));
-        };
+        ggml_tensor * k_cache = attn->get_k(ctx0, il);
+        ggml_tensor * v_cache = attn->get_v(ctx0, il);
         // Keep the conservative rule for selector builds and shapes outside the measured configuration.
-        const int64_t ratio = n_tokens/k->ne[3] <= 8 ? 4 : 16;
-        if (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && cache_on_device(k) && cache_on_device(v) &&
-                k->ne[2] >= 8192) {
-            const bool v_trans = v->nb[1] > v->nb[2];
-            k = ggml_permute(ctx0, k, 0, 2, 1, 3);
-            v = ggml_permute(ctx0, v, 0, 2, 1, 3);
-            if (v_trans) {
-                v = ggml_transpose(ctx0, v);
-            }
+        const int64_t ratio = n_tokens/k_cache->ne[3] <= 8 ? 4 : 16;
+        if (k_cache->type == GGML_TYPE_Q8_0 && v_cache->type == GGML_TYPE_Q8_0 &&
+                cache_on_device(k_cache) && cache_on_device(v_cache) && k_cache->ne[2] >= 8192) {
+            auto [k, v] = qsa_attn_kv(ctx0, k_cache, v_cache);
             const int64_t n_stream = k->ne[3];
             ggml_tensor * indices = ggml_qsa_select(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs, inp_kpool->n_kv);
             ggml_tensor * q_probe = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, hparams.n_embd_head_k(), n_tokens/n_stream, n_head, n_stream);
@@ -1028,25 +1034,39 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     // keep the cells of the live picked pools and the tail, -inf elsewhere
     // all retained cells are in the token's sequence, so the kq_mask is not needed
-    if (inp_kpool->n_group > 0) {
+    if (device_attn && inp_kpool->n_group > 0) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
-        const int64_t n_group = inp_kpool->n_group;
-        const int64_t n_res   = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group);
+        ggml_tensor * k_cache = attn->get_k(ctx0, il);
+        ggml_tensor * v_cache = attn->get_v(ctx0, il);
+        if (k_cache->ne[3] == 1 && v_cache->ne[3] == 1 && cache_on_device(k_cache) && cache_on_device(v_cache)) {
+            const int64_t n_group = inp_kpool->n_group;
+            const int64_t n_res   = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group);
+            ggml_tensor * rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+                    inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32);
+            ggml_tensor * sel = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+                    inp_kpool->n_kv, n_res, n_group, type_mask);
 
-        *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
-                inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, n_groups]
-        cb(*sel_rows, "indexer_sel_rows", il);
-
-        ggml_tensor * sel = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
-                inp_kpool->n_kv, n_res, n_group, type_mask); // [n_res, n_groups*n_group]
-        cb(sel, "indexer_sel", il);
-
-        // probed with the row-list attention: a backend without the op keeps the mask path
-        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
-        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel,       il});
-
-        return sel;
+            // The full-cache capability probe can take the native sparse path, leaving row-list support untested.
+            // Probe the actual grouped layout without adding nodes or allocating buffers on a miss.
+            auto [k, v] = qsa_attn_kv(ctx0, k_cache, v_cache);
+            k = k->type == GGML_TYPE_F32 ? ggml_cast(ctx0, k, GGML_TYPE_F16) : k;
+            v = v->type == GGML_TYPE_F32 ? ggml_cast(ctx0, v, GGML_TYPE_F16) : v;
+            ggml_tensor * q = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, k->ne[0], n_head, n_group, rows->ne[1]);
+            q = ggml_permute(ctx0, q, 0, 2, 1, 3);
+            ggml_tensor * mask = ggml_reshape_4d(ctx0, sel, n_res, n_group, 1, rows->ne[1]);
+            const float softcap = hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f;
+            ggml_tensor * probe = ggml_flash_attn_ext_rows(ctx0, q, k, v, mask, rows, 1.0f, hparams.f_max_alibi_bias, softcap);
+            if (ggml_backend_dev_supports_op(dev, probe) &&
+                    ggml_backend_dev_supports_op(dev, rows) && ggml_backend_dev_supports_op(dev, sel)) {
+                cb(rows, "indexer_sel_rows", il);
+                cb(sel, "indexer_sel", il);
+                res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, rows, il});
+                res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel,  il});
+                *sel_rows = rows;
+                return sel;
+            }
+        }
     }
 
     if (cparams.fused_top_k_mask) {
@@ -1158,16 +1178,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
     ggml_tensor * cur;
     if (sel->type == GGML_TYPE_I32) {
-        const bool v_trans = v->nb[1] > v->nb[2];
         const int64_t n_stream = k->ne[3];
         q = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2]/n_stream, n_stream,
                 q->nb[1], q->nb[2], q->nb[2]*(q->ne[2]/n_stream), 0);
         q = ggml_permute(ctx0, q, 0, 2, 1, 3);
-        k = ggml_permute(ctx0, k, 0, 2, 1, 3);
-        v = ggml_permute(ctx0, v, 0, 2, 1, 3);
-        if (v_trans) {
-            v = ggml_transpose(ctx0, v);
-        }
+        std::tie(k, v) = qsa_attn_kv(ctx0, k, v);
         ggml_tensor * indices = ggml_reshape_4d(ctx0, sel, n_sel, q->ne[1], 1, n_stream);
         cur = ggml_flash_attn_sparse(ctx0, q, k, v, indices, kq_scale);
         res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, cur, il});
