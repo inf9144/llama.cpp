@@ -40,6 +40,19 @@ def trace_launcher(source, folder, library, trace):
     return launch
 
 
+def trace_request(folder, source, preload, env, build, request, label):
+    trace = folder / 'verify.jsonl'
+    launch = trace_launcher(source, folder, preload, trace)
+    session = folder / 'server'
+    runner.say(f'{label}: trace one original short request on {build}')
+    with diag.server(ROOT, session, launch, candidate=True, env=env, note='DFlash2 verify trace'):
+        props = json.loads((session / 'props.json').read_text())
+        runner.require_runtime_build(props, build)
+        trace.touch()
+        result = runner.send_request(request, session / 'workload', 180)
+    return result, trace
+
+
 def load_trace(path, drafted):
     events = iter(json.loads(line) for line in path.read_text().splitlines())
     anchor = next(events, None)
@@ -231,6 +244,71 @@ def report_first_divergence(out, source, prior, traces, report, round_number, po
             runner.say(f'{case}, draft stage {change["name"]}: max abs delta={change["max_abs_delta"]:.6g}')
 
 
+def compare_target_path(baseline, trace, expected, result, divergence):
+    counts = ('draft_n', 'draft_n_accepted')
+    count = expected['usage']['completion_tokens']
+    first = diag.first_difference(baseline['tokens'][:count], trace['tokens'][:count])
+    rounds = len(trace['rounds'])
+    matches = (first is None and rounds == len(baseline['rounds'])
+               and all(result[key] == expected[key] for key in ('content_sha256', 'usage'))
+               and all(result['timings'][key] == expected['timings'][key] for key in counts))
+    return dict(first_different_token=first, baseline_workload_matches=matches, verify_rounds=rounds,
+                first_divergence=compare_draft_row(baseline, trace, divergence['round'], divergence['position']))
+
+
+def trace_target_paths(out, source, original, source_trace, replay, request, env, report):
+    if not replay.get('complete') or not replay.get('first_divergence_replays') or replay['builds'] != original['builds']:
+        raise ValueError('Expected a complete --trace-first-divergence run on the original builds')
+    native_source = Path(replay['stage_source'])
+    previous = json.loads((native_source / 'report.json').read_text())
+    if not previous.get('complete') or previous['builds'] != original['builds']:
+        raise ValueError('Expected the original native candidate trace')
+    report['divergence'] = replay['divergence']
+    expected = replay['runs']['baseline']
+    baseline = load_trace(source_trace / 'baseline/verify.jsonl', expected['timings']['draft_n'])
+    candidate = previous['runs']['candidate']
+    native = load_trace(native_source / 'candidate/verify.jsonl', candidate['timings']['draft_n'])
+    report['runs'].update(baseline=expected, native=candidate)
+    comparisons = report['target_path_comparisons'] = {
+        'native': compare_target_path(baseline, native, expected, candidate, replay['divergence']),
+    }
+
+    flags = ('LLAMA_KV_ROWS_DISABLE', 'LLAMA_SPEC_LEGACY_PLE')
+    launch = (source / 'launch-candidate.fish').read_text()
+    build = original['builds']['candidate']
+    sources = [Path(__file__).with_name(name) for name in ('spec-verify-trace.cpp', 'spec-target-paths.cpp')]
+    with tempfile.TemporaryDirectory(prefix='spec-target-paths-') as scratch:
+        library = Path(scratch) / 'candidate' / 'libspec-verify-trace.so'
+        with (out / 'trace-build.log').open('wb') as log:
+            build_trace(library, sources, log, build)
+        for case, enabled in (('qsa-mask', flags[:1]), ('original-ple', flags[1:]), ('qsa-mask-original-ple', flags)):
+            folder = out / case
+            folder.mkdir()
+            child_env = {key: value for key, value in env.items() if key not in flags}
+            child_env.update(dict.fromkeys(enabled, '1'))
+            result, trace_path = trace_request(folder, launch, library, child_env, build, request, case)
+            trace = load_trace(trace_path, result['timings']['draft_n'])
+            if len(trace['tokens']) < result['usage']['completion_tokens']:
+                raise ValueError(f'{case}: trace did not cover all generated tokens')
+            report['runs'][case] = result
+            comparison = comparisons[case] = compare_target_path(baseline, trace, expected, result, replay['divergence'])
+            log = (folder / 'server/instrumented/trace.log').read_text(errors='replace')
+            paths = [tuple(map(int, row)) for row in re.findall(
+                r'spec target paths: qsa_rows=(\d+) ple_direct=(\d+) ple_original=(\d+)', log)]
+            actual = comparison['graph_nodes'] = dict(zip(('qsa_rows', 'ple_direct', 'ple_original'), map(sum, zip(*paths))))
+            expected_paths = (flags[0] not in enabled, flags[1] not in enabled, flags[1] in enabled)
+            if not paths or tuple(bool(n) for n in actual.values()) != expected_paths:
+                raise ValueError(f'{case}: unexpected target paths {actual}')
+            row = comparison['first_divergence']
+            q = f'{row["q_delta"]:.6g}' if row['comparable'] else row['reason']
+            t = result['timings']
+            runner.say(f'{case}: first different token={comparison["first_different_token"]}, '
+                       f'round {replay["divergence"]["round"]} q delta={q}, '
+                       f'{t["draft_n_accepted"]}/{t["draft_n"]} drafts accepted, '
+                       f'{comparison["verify_rounds"]} verify rounds, '
+                       f'baseline workload matches={comparison["baseline_workload_matches"]}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source_arg = parser.add_mutually_exclusive_group(required=True)
@@ -239,6 +317,8 @@ def main():
                             help='Trace tensors for baseline and frozen candidate from a completed feature replay')
     source_arg.add_argument('--trace-first-divergence', type=Path, metavar='VERIFY_RUN',
                             help='Replay baseline features and injected K/V through the first different proposal')
+    source_arg.add_argument('--trace-target-paths', type=Path, metavar='DIVERGENCE_RUN',
+                            help='Compare the QSA mask and original PLE convolution using the existing candidate')
     parser.add_argument('--request', type=Path, default=Path('moe-first-request.json'))
     parser.add_argument('--freeze-draft-inputs', action='store_true',
                         help='Replay baseline target features in a second candidate run up to its first draft')
@@ -267,6 +347,11 @@ def main():
                     raise ValueError('The source trace must have a first differing draft proposal within a shared round')
                 rounds = first['round']
                 report['divergence'] = dict(round=rounds, position=position)
+        elif args.trace_target_paths:
+            source_trace = (ROOT / args.trace_target_paths.expanduser()).resolve()
+            replay = json.loads((source_trace / 'report.json').read_text())
+            source = Path(replay['source_run'])
+            report['divergence_source'] = str(source_trace)
         else:
             source = (ROOT / args.source_run.expanduser()).resolve()
         report['source_run'] = str(source)
@@ -279,6 +364,10 @@ def main():
             raise ValueError('Request differs from the original A/B workload')
         env = rocm_env(Path(original['sdk']))
         report['builds'] = original['builds']
+        if args.trace_target_paths:
+            trace_target_paths(out, source, original, source_trace, replay, request, env, report)
+            report['complete'] = True
+            return 0
         if stage_source and prior['builds'] != original['builds']:
             raise ValueError('Feature replay does not match the original A/B builds')
         traces = {}
@@ -316,16 +405,10 @@ def main():
                 if args.trace_first_divergence and case in ('baseline', 'candidate_kv_frozen'):
                     mode = 'RECORD' if case == 'baseline' else 'REPLAY'
                     child_env[f'LLAMA_SPEC_DRAFT_KV_{mode}'] = str(Path(scratch) / 'injected-kv.bin')
-                trace = folder / 'verify.jsonl'
                 preload = Path(scratch) / build_case / library.name if stage_source else library
-                launch = trace_launcher((source / f'launch-{build_case}.fish').read_text(), folder, preload, trace)
                 session = folder / 'server'
-                runner.say(f'{case}: trace one original short request on {original["builds"][build_case]}')
-                with diag.server(ROOT, session, launch, candidate=True, env=child_env, note='DFlash2 verify trace'):
-                    props = json.loads((session / 'props.json').read_text())
-                    runner.require_runtime_build(props, original['builds'][build_case])
-                    trace.touch()
-                    result = runner.send_request(request, session / 'workload', 180)
+                result, trace = trace_request(folder, (source / f'launch-{build_case}.fish').read_text(),
+                                              preload, child_env, original['builds'][build_case], request, case)
                 if not frozen and not stage_source:
                     expected = control[build_case]['cold']
                     if any(result[key] != expected[key] for key in ('content_sha256', 'usage')) or any(
