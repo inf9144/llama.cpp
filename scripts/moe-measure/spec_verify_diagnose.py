@@ -112,6 +112,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source-run', type=Path, required=True, help='Completed upstream_ab.py run with short results')
     parser.add_argument('--request', type=Path, default=Path('moe-first-request.json'))
+    parser.add_argument('--freeze-draft-inputs', action='store_true',
+                        help='Replay baseline target features in a second candidate run up to its first draft')
     args = parser.parse_args()
     if runner.port_open():
         parser.error('Port 8080 is occupied')
@@ -130,34 +132,52 @@ def main():
         env = rocm_env(Path(original['sdk']))
         report['builds'] = original['builds']
         traces = {}
+        variants = [(case, case) for case in CASES]
+        sources = [Path(__file__).resolve().with_name('spec-verify-trace.cpp')]
+        if args.freeze_draft_inputs:
+            variants.append(('candidate_frozen', 'candidate'))
+            sources.append(sources[0].with_name('spec-draft-features.cpp'))
+            report['feature_chunks'] = {}
         with tempfile.TemporaryDirectory(prefix='spec-verify-trace-') as scratch:
             library = Path(scratch) / 'libspec-verify-trace.so'
             with (out / 'trace-build.log').open('wb') as log:
                 subprocess.run(['c++', '-std=c++17', '-O2', '-shared', '-fPIC', '-I', str(ROOT / 'include'),
-                                '-I', str(ROOT / 'ggml/include'),
-                                str(Path(__file__).resolve().with_name('spec-verify-trace.cpp')), '-ldl', '-o', str(library)],
+                                '-I', str(ROOT / 'ggml/include'), *map(str, sources), '-ldl', '-o', str(library)],
                                stdout=log, stderr=subprocess.STDOUT, check=True)
-            for case in CASES:
+            for case, build_case in variants:
                 folder = out / case
                 folder.mkdir()
+                frozen = case == 'candidate_frozen'
+                child_env = dict(env)
+                if args.freeze_draft_inputs:
+                    key = 'LLAMA_SPEC_DRAFT_FEATURES_REPLAY' if frozen else 'LLAMA_SPEC_DRAFT_FEATURES_RECORD'
+                    child_env[key] = str(Path(scratch) / ('baseline.features' if frozen else f'{case}.features'))
                 trace = folder / 'verify.jsonl'
-                launch = trace_launcher((source / f'launch-{case}.fish').read_text(), folder, library, trace)
+                launch = trace_launcher((source / f'launch-{build_case}.fish').read_text(), folder, library, trace)
                 session = folder / 'server'
-                runner.say(f'{case}: trace one original short request on {original["builds"][case]}')
-                with diag.server(ROOT, session, launch, candidate=True, env=env, note='DFlash2 verify trace'):
+                runner.say(f'{case}: trace one original short request on {original["builds"][build_case]}')
+                with diag.server(ROOT, session, launch, candidate=True, env=child_env, note='DFlash2 verify trace'):
                     props = json.loads((session / 'props.json').read_text())
-                    runner.require_runtime_build(props, original['builds'][case])
+                    runner.require_runtime_build(props, original['builds'][build_case])
                     trace.touch()
                     result = runner.send_request(request, session / 'workload', 180)
-                expected = control[case]['cold']
-                if any(result[key] != expected[key] for key in ('content_sha256', 'usage')) or any(
-                        result['timings'][key] != expected['timings'][key] for key in ('draft_n', 'draft_n_accepted')):
-                    raise ValueError(f'{case}: traced output or draft counters differ from the original run')
+                if not frozen:
+                    expected = control[build_case]['cold']
+                    if any(result[key] != expected[key] for key in ('content_sha256', 'usage')) or any(
+                            result['timings'][key] != expected['timings'][key] for key in ('draft_n', 'draft_n_accepted')):
+                        raise ValueError(f'{case}: traced output or draft counters differ from the original run')
+                if args.freeze_draft_inputs:
+                    log = (session / 'instrumented/trace.log').read_text(errors='replace')
+                    chunks = re.search(r'spec draft features: finished ([1-9]\d*) chunks before the first draft', log)
+                    if not chunks:
+                        raise ValueError(f'{case}: missing completed feature snapshot in the server log')
+                    report['feature_chunks'][case] = int(chunks[1])
                 traces[case] = load_trace(trace, result['timings']['draft_n'])
                 if len(traces[case]['tokens']) < result['usage']['completion_tokens']:
                     raise ValueError(f'{case}: trace did not cover all generated tokens')
                 report['runs'][case] = result
-                runner.say(f'{case}: {len(traces[case]["rounds"])} verify rounds, original output reproduced')
+                status = 'baseline features replayed through the first draft' if frozen else 'original output reproduced'
+                runner.say(f'{case}: {len(traces[case]["rounds"])} verify rounds, {status}')
 
         count = control['baseline']['cold']['usage']['completion_tokens']
         comparison = report['comparison'] = compare(traces['baseline'], traces['candidate'], count)
@@ -169,6 +189,13 @@ def main():
                        f'accepted {row["accepted_tokens"][0]} / {row["accepted_tokens"][1]}')
             runner.say(f'Shared-prefix probability deltas: draft q={row["shared_prefix_draft_q_delta"]}, '
                        f'target p={row["shared_prefix_target_p_delta"]}')
+        if args.freeze_draft_inputs:
+            replay = report['frozen_comparison'] = compare(traces['baseline'], traces['candidate_frozen'], count)
+            if not replay['shared_rounds'] or not comparison['shared_rounds']:
+                raise ValueError('The first draft has no shared token prefix')
+            native_q = comparison['shared_rounds'][0]['shared_prefix_draft_q_delta']
+            frozen_q = replay['shared_rounds'][0]['shared_prefix_draft_q_delta']
+            runner.say(f'First draft max probability deltas per row: native={native_q}, frozen features={frozen_q}')
         report['complete'] = True
     except (Exception, KeyboardInterrupt) as exc:
         report['failure'] = f'{type(exc).__name__}: {exc}'
