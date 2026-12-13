@@ -124,7 +124,7 @@ def compare(left, right, count):
     return report
 
 
-def build_trace(library, sources, log, build=None):
+def build_trace(library, sources, log, build=None, extra_headers=()):
     includes = [ROOT / 'include', ROOT / 'ggml/include']
     if build:
         # A tensor's operation enum must match the runtime that owns the graph.
@@ -132,7 +132,7 @@ def build_trace(library, sources, log, build=None):
         includes = [library.parent]
         library.parent.mkdir()
         headers = ('ggml.h', 'ggml-alloc.h', 'ggml-backend.h', 'ggml-cpu.h', 'ggml-opt.h', 'gguf.h')
-        for header in ('include/llama.h', *(f'ggml/include/{name}' for name in headers)):
+        for header in ('include/llama.h', *(f'ggml/include/{name}' for name in headers), *extra_headers):
             data = subprocess.check_output(['git', 'show', f'{revision}:{header}'], cwd=ROOT, stderr=log)
             (library.parent / Path(header).name).write_bytes(data)
     subprocess.run(['c++', '-std=c++17', '-O2', '-shared', '-fPIC', *(f'-I{path}' for path in includes),
@@ -343,7 +343,20 @@ def replay_draft_cache(out, source, original, ple_source, request, env, report):
                 runner.say(f'{label}: {row["reason"]}')
 
 
-def replay_cache_features(out, source, original, cache_source, prior, request, env, report):
+def write_draft_history(path, trace, baseline, count):
+    a, b = (data['rounds'][:count] for data in (trace, baseline))
+    if len(a) < count or len(b) < count or any(
+            (x['prefix'], x['accepted']) != (y['prefix'], y['accepted']) for x, y in zip(a, b)):
+        raise ValueError('The original runs need a common committed history before the selected round')
+    with path.open('w') as stream:
+        print(count, file=stream)
+        for row in a:
+            print(len(row['prefix']), *row['prefix'], len(row['draft']), file=stream)
+            for token, q in zip(row['draft'], row['q']):
+                print(token, len(q), *(value for pair in q for value in pair), file=stream)
+
+
+def replay_cache_features(out, source, original, cache_source, prior, request, env, report, history=None):
     if not prior.get('complete') or not prior.get('cache_replays') or prior['builds'] != original['builds']:
         raise ValueError('Expected a complete --replay-draft-cache run on the original builds')
     expected = prior['runs']['baseline']
@@ -359,9 +372,21 @@ def replay_cache_features(out, source, original, cache_source, prior, request, e
     with tempfile.TemporaryDirectory(prefix='spec-cache-features-') as scratch:
         scratch = Path(scratch)
         name = 'libspec-verify-trace.so'
+        history_rounds = round_number - 1 if history else 0
+        if history_rounds:
+            history_source, previous = history
+            known = previous['runs']['candidate_control']
+            require_same_request(control['candidate']['cold'], known, 'archived candidate control')
+            native = load_trace(history_source / 'candidate_control/verify.jsonl', known['timings']['draft_n'])
+            write_draft_history(scratch / 'draft-history.txt', native, baseline, history_rounds)
+            runner.say(f'Replay candidate proposals and draft probabilities through round {history_rounds}')
         with (out / 'trace-build.log').open('wb') as log:
             for case in CASES:
-                build_trace(scratch / case / name, sources, log, original['builds'][case])
+                if history_rounds and case == 'candidate':
+                    build_trace(scratch / case / name, [*sources, sources[0].with_name('spec-draft-history.cpp')],
+                                log, original['builds'][case], ('common/speculative.h', 'common/common.h', 'include/llama-cpp.h'))
+                else:
+                    build_trace(scratch / case / name, sources, log, original['builds'][case])
         for label, case, mode, tape in (
                 ('baseline', 'baseline', 'RECORD', 'baseline.features'),
                 ('candidate_control', 'candidate', 'RECORD', 'candidate.features'),
@@ -370,6 +395,8 @@ def replay_cache_features(out, source, original, cache_source, prior, request, e
             folder.mkdir()
             child_env = dict(env, LLAMA_SPEC_DRAFT_MATCH_PREFIX='1', LLAMA_SPEC_DRAFT_ROUNDS=str(round_number))
             child_env[f'LLAMA_SPEC_DRAFT_FEATURES_{mode}'] = str(scratch / tape)
+            if history_rounds and case == 'candidate':
+                child_env['LLAMA_SPEC_DRAFT_HISTORY'] = str(scratch / 'draft-history.txt')
             launch = (source / f'launch-{case}.fish').read_text()
             result, path = trace_request(folder, launch, scratch / case / name, child_env, original['builds'][case],
                                          request, label)
@@ -386,6 +413,21 @@ def replay_cache_features(out, source, original, cache_source, prior, request, e
             compared = comparisons[label] = compare_target_path(baseline, trace, expected, result, divergence)
             finished = status[1] == 'finished'
             compared['feature_tape'] = dict(finished=finished, chunks=int(status[2]), round=int(status[3] or 1))
+            if history_rounds and case == 'candidate':
+                rows = trace['rounds'][:history_rounds]
+                same_history = len(rows) == history_rounds and all(
+                    all(a[key] == b[key] for key in ('prefix', 'draft', 'q', 'accepted'))
+                    for a, b in zip(rows, native['rounds']))
+                compared['history_matches'] = same_history
+                if not same_history or f'spec draft history: replayed {history_rounds} rounds\n' not in log:
+                    raise ValueError(f'{label}: replay did not reproduce the original candidate verify history')
+                if mode == 'RECORD':
+                    row = compare_draft_row(native, trace, round_number, divergence['position'])
+                    if (not row['comparable'] or row['p_delta'] is None
+                            or max(row['q_delta'], row['p_delta']) > STAGE_PROBABILITY_TOLERANCE
+                            or row['draft_tokens'][0] != row['draft_tokens'][1]
+                            or row['accepted_tokens'][0] != row['accepted_tokens'][1]):
+                        raise ValueError(f'{label}: the pinned history changed the control at round {round_number}')
             if mode == 'RECORD':
                 require_same_request(control[case]['cold'], result, label)
                 if not finished:
@@ -408,10 +450,18 @@ def replay_cache_features(out, source, original, cache_source, prior, request, e
                            f'probabilities={row["token_probabilities"]}, accepted={row["accepted_tokens"]}')
             elif finished:
                 runner.say(f'{label}: round {round_number} cannot be compared: {row["reason"]}')
+                first_row = compare_draft_row(baseline, trace, round_number, 0)
+                if first_row['comparable']:
+                    compared['first_draft_position'] = first_row
+                    proposals = [tokens[0] for tokens in first_row['draft_tokens']]
+                    runner.say(f'{label}: draft position 1 q delta={first_row["q_delta"]:.6g}, '
+                               f'proposals={proposals}')
             first = compared['first_different_token']
             timings = result['timings']
             runner.say(f'{label}: first different output token={first + 1 if first is not None else "none"}, '
                        f'{compared["verify_rounds"]} verify rounds, {timings["draft_n_accepted"]}/{timings["draft_n"]} drafts accepted')
+            if history_rounds and not finished:
+                raise ValueError(f'{label}: the feature replay ended before the selected round')
 
 
 def trace_target_paths(out, source, original, source_trace, replay, request, env, report):
@@ -480,6 +530,8 @@ def main():
                             help='Compare the QSA mask and original PLE convolution using the existing candidate')
     source_arg.add_argument('--replay-cache-features', type=Path, metavar='CACHE_REPLAY_RUN',
                             help='Rebuild the candidate draft cache with baseline target features through the same verify round')
+    source_arg.add_argument('--replay-cache-with-fixed-history', type=Path, metavar='FEATURE_REPLAY_RUN',
+                            help='Repeat the feature replay with the earlier candidate proposals and probabilities held fixed')
     parser.add_argument('--request', type=Path, default=Path('moe-first-request.json'))
     parser.add_argument('--freeze-draft-inputs', action='store_true',
                         help='Replay baseline target features in a second candidate run up to its first draft')
@@ -495,6 +547,7 @@ def main():
     report = dict(complete=False, runs={})
     try:
         stage_source = None
+        history = None
         stage_option = args.trace_draft_stages or args.trace_first_divergence
         freeze_inputs = args.freeze_draft_inputs or stage_option is not None
         rounds = 1
@@ -517,9 +570,20 @@ def main():
             replay = json.loads((source_trace / 'report.json').read_text())
             source = Path(replay['source_run'])
             report['divergence_source'] = str(source_trace)
-        elif args.replay_cache_features:
-            cache_source = (ROOT / args.replay_cache_features.expanduser()).resolve()
+        elif args.replay_cache_features or args.replay_cache_with_fixed_history:
+            if args.replay_cache_with_fixed_history:
+                history_source = (ROOT / args.replay_cache_with_fixed_history.expanduser()).resolve()
+                previous = json.loads((history_source / 'report.json').read_text())
+                if not previous.get('complete') or not previous.get('feature_replays', {}).get('candidate_control'):
+                    raise ValueError('Expected a complete --replay-cache-features run')
+                cache_source = Path(previous['feature_replay_source'])
+                history = history_source, previous
+                report['history_source'] = str(history_source)
+            else:
+                cache_source = (ROOT / args.replay_cache_features.expanduser()).resolve()
             prior = json.loads((cache_source / 'report.json').read_text())
+            if history and (previous['builds'] != prior['builds'] or previous['divergence'] != prior['divergence']):
+                raise ValueError('The feature replay and draft cache replay used different builds or verify rounds')
             source = Path(prior['source_run'])
             report['feature_replay_source'] = str(cache_source)
         else:
@@ -540,8 +604,8 @@ def main():
             replay_draft_cache(out, source, original, ple_source, request, env, report)
             report['complete'] = True
             return 0
-        if args.replay_cache_features:
-            replay_cache_features(out, source, original, cache_source, prior, request, env, report)
+        if args.replay_cache_features or args.replay_cache_with_fixed_history:
+            replay_cache_features(out, source, original, cache_source, prior, request, env, report, history)
             report['complete'] = True
             return 0
         if args.trace_target_paths:
