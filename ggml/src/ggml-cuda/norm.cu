@@ -201,7 +201,7 @@ static __global__ void rms_norm_f32(const T *     x,
                         tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
                     }
                 }
-                tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+                tmp = rms_norm_block_sum<block_size, T>(tmp, s_sum);
                 const float scale = rsqrtf(tmp / ncols + eps);
 
 #pragma unroll
@@ -241,7 +241,7 @@ static __global__ void rms_norm_f32(const T *     x,
                 }
 
                 // sum up partial sums
-                tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+                tmp = rms_norm_block_sum<block_size, T>(tmp, s_sum);
 
                 const float mean = tmp / ncols;
                 const float scale = rsqrtf(mean + eps);
@@ -522,13 +522,13 @@ static __global__ void __launch_bounds__(256) rms_norm_rows_f32(
                 xs[k] = x4[col];
                 sum += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
             }
-            part[k] = warp_reduce_sum(sum);
+            part[k] = rms_norm_warp_sum(sum);
         }
     }
     float sum = part[0];
     if (ncols > 128) {
         sum = lane == 0 ? part[0] : lane == 1 ? part[1] : 0.0f;
-        sum = warp_reduce_sum(sum);
+        sum = rms_norm_warp_sum(sum);
     }
     const float scale = rsqrtf(sum / ncols + eps);
 #pragma unroll
