@@ -2,7 +2,6 @@
 #include "ggml-cuda/common.cuh"
 #include "ggml.h"
 #include "rope.cuh"
-#include "norm.cuh"
 
 struct rope_corr_dims {
     float v[2];
@@ -810,7 +809,7 @@ static __global__ void rms_norm_mul_rope_f32(
                 tmp += xi * xi;
             }
 
-            tmp = rms_norm_block_sum<block_size>(tmp, s_sum);
+            tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
 
             const float scale = rsqrtf(tmp/ncols + eps);
 
