@@ -173,12 +173,72 @@ def report_stages(out, source, prior, traces, report):
                        f'max abs {change["max_abs_delta"]:.6g}, relative {change["relative_max"]:.3%}')
 
 
+def compare_draft_row(left, right, round_number, position):
+    if min(len(left['rounds']), len(right['rounds'])) < round_number:
+        return dict(comparable=False, reason='The requested round was not reached')
+    a, b = (trace['rounds'][round_number - 1] for trace in (left, right))
+    if a['prefix'] != b['prefix'] or a['draft'][:position] != b['draft'][:position]:
+        return dict(comparable=False, reason='Committed tokens or preceding draft tokens differ',
+                    committed_lengths=[len(a['prefix']), len(b['prefix'])])
+    if min(len(a['q']), len(b['q'])) <= position:
+        return dict(comparable=False, reason='Draft ended before the requested position')
+    qa, qb = a['q'][position], b['q'][position]
+    ids = sorted({a['draft'][position], b['draft'][position]})
+    p_delta = (distribution_delta(a['samples'][position]['p'], b['samples'][position]['p'])
+               if min(len(a['samples']), len(b['samples'])) > position else None)
+    return dict(comparable=True, committed_tokens=len(a['prefix']), draft_tokens=[a['draft'], b['draft']],
+                accepted_tokens=[a['accepted'], b['accepted']], q_delta=distribution_delta(qa, qb), p_delta=p_delta,
+                token_probabilities={token: [dict(q).get(token, 0.0) for q in (qa, qb)] for token in ids})
+
+
+def report_first_divergence(out, source, prior, traces, report, round_number, position):
+    originals = {case: load_trace(source / case / 'verify.jsonl', prior['runs'][case]['timings']['draft_n'])
+                 for case in CASES}
+    old_baseline = originals['baseline']
+    baseline = traces['baseline']
+    control = compare(old_baseline, baseline, len(old_baseline['tokens']))
+    rows = control['shared_rounds'][:round_number]
+    report['divergence_baseline_control'] = dict(anchor_p_delta=control['anchor_p_delta'], rounds=rows)
+    if (control['anchor_p_delta'] > STAGE_PROBABILITY_TOLERANCE or len(rows) != round_number
+            or any(row['draft_tokens'][0] != row['draft_tokens'][1]
+            or row['accepted_tokens'][0] != row['accepted_tokens'][1]
+            or row['target_samples'][0] != row['target_samples'][1]
+            or max([0.0, *row['shared_prefix_draft_q_delta'],
+                    *row['shared_prefix_target_p_delta']]) > STAGE_PROBABILITY_TOLERANCE for row in rows)):
+        raise ValueError(f'The instrumented baseline changed through round {round_number}')
+    reference = report['first_divergence_replays'] = {}
+    replays = {'features': 'candidate_frozen', 'features_and_injected_kv': 'candidate_kv_frozen'}
+    comparisons = {'native': originals['candidate'], **{name: traces[case] for name, case in replays.items()}}
+    for name, trace in comparisons.items():
+        result = reference[name] = compare_draft_row(baseline, trace, round_number, position)
+        if result['comparable']:
+            runner.say(f'Round {round_number}, draft position {position + 1}, {name}: '
+                       f'proposed {result["draft_tokens"][0][position]} / {result["draft_tokens"][1][position]}, '
+                       f'q delta={result["q_delta"]:.6g}, p delta={result["p_delta"]}, '
+                       f'probabilities={result["token_probabilities"]}')
+        else:
+            runner.say(f'Round {round_number}, {name}: {result["reason"]}')
+
+    left = read_trace(out / 'baseline' / 'draft-stages.tsv')
+    last_graph = max(key[0] for key in left)
+    for name, case in replays.items():
+        right = read_trace(out / case / 'draft-stages.tsv')
+        differences = compare_tensors(left, right)
+        report.setdefault('stage_differences', {})[case] = differences
+        if not reference[name]['comparable']:
+            continue
+        for change in [d for d in differences if d['graph'] == last_graph][:4]:
+            runner.say(f'{case}, draft stage {change["name"]}: max abs delta={change["max_abs_delta"]:.6g}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source_arg = parser.add_mutually_exclusive_group(required=True)
     source_arg.add_argument('--source-run', type=Path, help='Completed upstream_ab.py run with short results')
     source_arg.add_argument('--trace-draft-stages', type=Path, metavar='VERIFY_RUN',
                             help='Trace tensors for baseline and frozen candidate from a completed feature replay')
+    source_arg.add_argument('--trace-first-divergence', type=Path, metavar='VERIFY_RUN',
+                            help='Replay baseline features and injected K/V through the first different proposal')
     parser.add_argument('--request', type=Path, default=Path('moe-first-request.json'))
     parser.add_argument('--freeze-draft-inputs', action='store_true',
                         help='Replay baseline target features in a second candidate run up to its first draft')
@@ -190,14 +250,23 @@ def main():
     report = dict(complete=False, runs={})
     try:
         stage_source = None
-        freeze_inputs = args.freeze_draft_inputs or args.trace_draft_stages is not None
-        if args.trace_draft_stages:
-            stage_source = (ROOT / args.trace_draft_stages.expanduser()).resolve()
+        stage_option = args.trace_draft_stages or args.trace_first_divergence
+        freeze_inputs = args.freeze_draft_inputs or stage_option is not None
+        rounds = 1
+        if stage_option:
+            stage_source = (ROOT / stage_option.expanduser()).resolve()
             prior = json.loads((stage_source / 'report.json').read_text())
             if not prior.get('complete') or not prior.get('frozen_comparison'):
                 raise ValueError('Expected a complete --freeze-draft-inputs trace')
             source = Path(prior['source_run'])
             report['stage_source'] = str(stage_source)
+            if args.trace_first_divergence:
+                first = prior.get('comparison', {}).get('first_different_round')
+                if not first or (position := diag.first_difference(*first['draft_tokens'])) is None or any(
+                        len(tokens) <= position for tokens in first['draft_tokens']):
+                    raise ValueError('The source trace must have a first differing draft proposal within a shared round')
+                rounds = first['round']
+                report['divergence'] = dict(round=rounds, position=position)
         else:
             source = (ROOT / args.source_run.expanduser()).resolve()
         report['source_run'] = str(source)
@@ -221,18 +290,21 @@ def main():
             report['feature_chunks'] = {}
         if stage_source:
             variants.remove(('candidate', 'candidate'))
+        if args.trace_first_divergence:
+            variants.append(('candidate_kv_frozen', 'candidate'))
+            report['injected_kv_tensors'] = {}
         with tempfile.TemporaryDirectory(prefix='spec-verify-trace-') as scratch:
             library = Path(scratch) / 'libspec-verify-trace.so'
             with (out / 'trace-build.log').open('wb') as log:
                 if not stage_source:
                     build_trace(library, sources, log)
                 else:
-                    for _, build_case in variants:
+                    for build_case in CASES:
                         build_trace(Path(scratch) / build_case / library.name, sources, log, original['builds'][build_case])
             for case, build_case in variants:
                 folder = out / case
                 folder.mkdir()
-                frozen = case == 'candidate_frozen'
+                frozen = case.startswith('candidate_')
                 child_env = dict(env)
                 if freeze_inputs:
                     key = 'LLAMA_SPEC_DRAFT_FEATURES_REPLAY' if frozen else 'LLAMA_SPEC_DRAFT_FEATURES_RECORD'
@@ -240,6 +312,10 @@ def main():
                 if stage_source:
                     child_env['LLAMA_SPEC_DRAFT_STAGE_TRACE'] = str(folder / 'draft-stages.tsv')
                     child_env['LLAMA_SPEC_DRAFT_PROJECTION'] = str(Path(scratch) / 'projection.bin')
+                    child_env['LLAMA_SPEC_DRAFT_ROUNDS'] = str(rounds)
+                if args.trace_first_divergence and case in ('baseline', 'candidate_kv_frozen'):
+                    mode = 'RECORD' if case == 'baseline' else 'REPLAY'
+                    child_env[f'LLAMA_SPEC_DRAFT_KV_{mode}'] = str(Path(scratch) / 'injected-kv.bin')
                 trace = folder / 'verify.jsonl'
                 preload = Path(scratch) / build_case / library.name if stage_source else library
                 launch = trace_launcher((source / f'launch-{build_case}.fish').read_text(), folder, preload, trace)
@@ -257,7 +333,8 @@ def main():
                         raise ValueError(f'{case}: traced output or draft counters differ from the original run')
                 if freeze_inputs:
                     log = (session / 'instrumented/trace.log').read_text(errors='replace')
-                    chunks = re.search(r'spec draft features: finished ([1-9]\d*) chunks before the first draft', log)
+                    end_marker = 'the first draft' if rounds == 1 else f'draft round {rounds}'
+                    chunks = re.search(rf'spec draft features: finished ([1-9]\d*) chunks before {end_marker}', log)
                     if not chunks:
                         raise ValueError(f'{case}: missing completed feature snapshot in the server log')
                     report['feature_chunks'][case] = int(chunks[1])
@@ -265,7 +342,16 @@ def main():
                         match = re.search(r'^spec draft projection: (\{.*\})$', log, re.M)
                         if not match:
                             raise ValueError('Missing draft projection replay in the server log')
-                        report['projection'] = json.loads(match[1])
+                        projection = json.loads(match[1])
+                        if args.trace_first_divergence:
+                            report.setdefault('projections', {})[case] = projection
+                        else:
+                            report['projection'] = projection
+                    if args.trace_first_divergence and case in ('baseline', 'candidate_kv_frozen'):
+                        kv = re.search(r'spec draft features: finished ([1-9]\d*) injected K/V tensors', log)
+                        if not kv:
+                            raise ValueError(f'{case}: missing completed injected K/V snapshot in the server log')
+                        report['injected_kv_tensors'][case] = int(kv[1])
                 traces[case] = load_trace(trace, result['timings']['draft_n'])
                 if len(traces[case]['tokens']) < result['usage']['completion_tokens']:
                     raise ValueError(f'{case}: trace did not cover all generated tokens')
@@ -275,6 +361,12 @@ def main():
                 runner.say(f'{case}: {len(traces[case]["rounds"])} verify rounds, {status}')
 
         count = control['baseline']['cold']['usage']['completion_tokens']
+        if args.trace_first_divergence:
+            if len(set(report['injected_kv_tensors'].values())) != 1 or len(set(report['feature_chunks'].values())) != 1:
+                raise ValueError('Replay tensor or feature chunk counts differ from the baseline')
+            report_first_divergence(out, stage_source, prior, traces, report, rounds, position)
+            report['complete'] = True
+            return 0
         if stage_source:
             report['frozen_comparison'] = compare(traces['baseline'], traces['candidate_frozen'], count)
             report_stages(out, stage_source, prior, traces, report)

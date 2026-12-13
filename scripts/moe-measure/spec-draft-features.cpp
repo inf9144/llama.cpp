@@ -88,6 +88,35 @@ bool is_stage(const ggml_tensor * tensor, bool injecting) {
     return std::find(std::begin(stages), std::end(stages), stage) != std::end(stages);
 }
 
+void transfer_injected_kv(ggml_tensor * tensor, std::FILE * stream, bool replay) {
+    const std::string_view name(tensor->name);
+    std::array<char, GGML_MAX_NAME> label{};
+    std::array<int64_t, GGML_MAX_DIMS> shape{};
+    std::copy(name.begin(), name.end(), label.begin());
+    std::copy(std::begin(tensor->ne), std::end(tensor->ne), shape.begin());
+    std::vector<float> values(ggml_nelements(tensor));
+    if (replay) {
+        std::array<char, GGML_MAX_NAME> saved_label;
+        std::array<int64_t, GGML_MAX_DIMS> saved_shape;
+        if (std::fread(saved_label.data(), 1, saved_label.size(), stream) != saved_label.size() ||
+                saved_label != label ||
+                std::fread(saved_shape.data(), sizeof(int64_t), saved_shape.size(), stream) != saved_shape.size() ||
+                saved_shape != shape ||
+                std::fread(values.data(), sizeof(float), values.size(), stream) != values.size()) {
+            std::fprintf(stderr, "spec draft features: unexpected injected K/V tensor %s\n", tensor->name);
+            fail("injected K/V order or shape differs from the baseline");
+        }
+        ggml_backend_tensor_set(tensor, values.data(), 0, ggml_nbytes(tensor));
+    } else {
+        ggml_backend_tensor_get(tensor, values.data(), 0, ggml_nbytes(tensor));
+        if (std::fwrite(label.data(), 1, label.size(), stream) != label.size() ||
+                std::fwrite(shape.data(), sizeof(int64_t), shape.size(), stream) != shape.size() ||
+                std::fwrite(values.data(), sizeof(float), values.size(), stream) != values.size()) {
+            fail("cannot write injected K/V");
+        }
+    }
+}
+
 void sample_stage(std::FILE * trace, const ggml_tensor * tensor, int64_t tokens) {
     const int64_t count = ggml_nelements(tensor);
     if (count % tokens != 0) {
@@ -238,6 +267,9 @@ struct draft_probe {
     ggml_backend_sched_t sched;
     const char * projection_path;
     bool replay;
+    std::FILE * injected_kv;
+    bool replay_kv;
+    int * kv_tensors;
     bool projection_handled = false;
 };
 
@@ -256,18 +288,28 @@ bool probe_stage(ggml_tensor * tensor, bool ask, void * context) {
         }
         return true;
     }
-    const bool selected = probe.trace && is_stage(tensor, probe.chunk != nullptr);
-    if (!ask && selected) {
-        sample_stage(probe.trace, tensor, probe.tokens);
+    if (!(probe.trace || probe.injected_kv) || !is_stage(tensor, probe.chunk != nullptr)) {
+        return false;
     }
-    return selected;
+    const bool kv = probe.injected_kv && probe.chunk && std::strcmp(tensor->name, "inp_g_embeddings") != 0;
+    if (!ask) {
+        if (kv) {
+            transfer_injected_kv(tensor, probe.injected_kv, probe.replay_kv);
+            ++*probe.kv_tensors;
+        }
+        if (probe.trace) {
+            sample_stage(probe.trace, tensor, probe.tokens);
+        }
+    }
+    return kv || probe.trace;
 }
 
 using compute_fn = decltype(&ggml_backend_sched_graph_compute_async);
 
 ggml_status compute_with_probe(compute_fn compute, ggml_backend_sched_t sched, ggml_cgraph * graph,
         feature_chunk * chunk, const char * stages, int stage_graph, int64_t tokens,
-        const char * projection_path = nullptr, bool replay = false) {
+        const char * projection_path = nullptr, bool replay = false,
+        std::FILE * injected_kv = nullptr, bool replay_kv = false, int * kv_tensors = nullptr) {
     std::unique_ptr<std::FILE, int (*)(std::FILE *)> trace(nullptr, &std::fclose);
     if (stages) {
         trace.reset(std::fopen(stages, "a"));
@@ -285,11 +327,12 @@ ggml_status compute_with_probe(compute_fn compute, ggml_backend_sched_t sched, g
             return node->op == GGML_OP_MUL_MAT && std::strcmp(node->src[0]->name, "blk.0.attn_conv_proj.weight") == 0;
         });
         if (match == end) {
-            fail("first draft has no layer-zero attention convolution projection");
+            fail("draft has no layer-zero attention convolution projection");
         }
         projection = *match;
     }
-    draft_probe probe = { chunk, trace.get(), tokens, projection, sched, projection_path, replay };
+    draft_probe probe = { chunk, trace.get(), tokens, projection, sched, projection_path, replay,
+        injected_kv, replay_kv, kv_tensors };
     ggml_backend_sched_set_eval_callback(sched, probe_stage, &probe);
     const auto status = compute(sched, graph);
     ggml_backend_sched_set_eval_callback(sched, nullptr, nullptr);
@@ -300,6 +343,19 @@ ggml_status compute_with_probe(compute_fn compute, ggml_backend_sched_t sched, g
         fail("scheduler did not reach the draft projection");
     }
     return status;
+}
+
+int trace_round_limit() {
+    const char * value = std::getenv("LLAMA_SPEC_DRAFT_ROUNDS");
+    if (!value) {
+        return 1;
+    }
+    char * end = nullptr;
+    const long count = std::strtol(value, &end, 10);
+    if (*end || count < 1 || count > 128) {
+        fail("invalid number of draft rounds");
+    }
+    return int(count);
 }
 
 } // namespace
@@ -314,19 +370,42 @@ extern "C" ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched
     const char * ready = std::getenv("LLAMA_SPEC_VERIFY_TRACE");
     static bool done = false;
     static int chunks = 0;
+    static int drafts = 0;
+    static int kv_tensors = 0;
     static std::unique_ptr<std::FILE, int (*)(std::FILE *)> snapshot(nullptr, &std::fclose);
+    static std::unique_ptr<std::FILE, int (*)(std::FILE *)> injected_kv(nullptr, &std::fclose);
     if (done || (!record && !replay) || !ready || access(ready, F_OK) != 0) {
         return compute(sched, graph);
     }
     const char * stages = std::getenv("LLAMA_SPEC_DRAFT_STAGE_TRACE");
+    const char * kv_record = std::getenv("LLAMA_SPEC_DRAFT_KV_RECORD");
+    const char * kv_replay = std::getenv("LLAMA_SPEC_DRAFT_KV_REPLAY");
+    static const int limit = trace_round_limit();
     if (const auto * lattice = ggml_graph_get_tensor(graph, "dflash2_lattice")) {
+        ++drafts;
+        if (drafts < limit) {
+            return compute(sched, graph);
+        }
         if (chunks == 0 || (replay && (std::fgetc(snapshot.get()) != EOF || std::ferror(snapshot.get())))) {
-            fail("incomplete feature snapshot at the first draft");
+            fail("incomplete feature snapshot at the requested draft");
         }
         if (std::fclose(snapshot.release()) != 0) {
             fail("cannot close the feature snapshot");
         }
-        std::fprintf(stderr, "spec draft features: finished %d chunks before the first draft\n", chunks);
+        if (injected_kv) {
+            if (kv_tensors == 0 || (kv_replay && (std::fgetc(injected_kv.get()) != EOF || std::ferror(injected_kv.get())))) {
+                fail("incomplete injected K/V snapshot at the requested draft");
+            }
+            if (std::fclose(injected_kv.release()) != 0) {
+                fail("cannot close the injected K/V snapshot");
+            }
+            std::fprintf(stderr, "spec draft features: finished %d injected K/V tensors\n", kv_tensors);
+        }
+        if (limit == 1) {
+            std::fprintf(stderr, "spec draft features: finished %d chunks before the first draft\n", chunks);
+        } else {
+            std::fprintf(stderr, "spec draft features: finished %d chunks before draft round %d\n", chunks, drafts);
+        }
         done = true;
         if (stages) {
             return compute_with_probe(compute, sched, graph, nullptr, stages, chunks, ggml_nrows(lattice),
@@ -338,14 +417,21 @@ extern "C" ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched
             if (!snapshot) {
                 fail("cannot open the feature snapshot");
             }
+            if (kv_record || kv_replay) {
+                injected_kv.reset(std::fopen(kv_replay ? kv_replay : kv_record, kv_replay ? "rb" : "wb"));
+                if (!injected_kv) {
+                    fail("cannot open the injected K/V snapshot");
+                }
+            }
         }
         feature_chunk chunk = { features, ggml_graph_get_tensor(graph, "inp_pos"), snapshot.get(), replay != nullptr };
         ++chunks;
         if (features->op == GGML_OP_NONE) {
             transfer(chunk);
         }
-        if (!chunk.handled || stages) {
-            return compute_with_probe(compute, sched, graph, &chunk, stages, chunks - 1, ggml_nrows(features));
+        if (!chunk.handled || stages || injected_kv) {
+            return compute_with_probe(compute, sched, graph, &chunk, stages, chunks - 1, ggml_nrows(features),
+                    nullptr, false, injected_kv.get(), kv_replay != nullptr, &kv_tensors);
         }
     }
     return compute(sched, graph);
