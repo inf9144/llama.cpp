@@ -7,8 +7,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <memory>
+#include <string_view>
 #include <vector>
 #include <dlfcn.h>
 #include <unistd.h>
@@ -66,19 +66,102 @@ void transfer(feature_chunk & chunk) {
     chunk.handled = true;
 }
 
-bool transfer_at_gather(ggml_tensor * tensor, bool ask, void * context) {
-    auto & chunk = *static_cast<feature_chunk *>(context);
-    if (ask) {
-        return tensor == chunk.features;
+bool is_stage(const ggml_tensor * tensor, bool injecting) {
+    if (tensor->type != GGML_TYPE_F32 || !tensor->buffer || !ggml_is_contiguous(tensor) || ggml_nelements(tensor) == 0) {
+        return false;
     }
-    transfer(chunk);
-    return true;
+    const std::string_view name(tensor->name);
+    const auto separator = name.rfind('-');
+    if (separator != std::string_view::npos && name.find_first_not_of("0123456789", separator + 1) != std::string_view::npos) {
+        return false;
+    }
+    const auto stage = name.substr(0, separator);
+    if (injecting) {
+        return stage == "inp_g_embeddings" || stage == "Kcur_injected" || stage == "Vcur_injected";
+    }
+    static constexpr std::string_view stages[] = {
+        "inp_noise_embd", "noise_norm", "attn_conv_in", "Qcur", "Kcur", "Vcur", "kqv_out",
+        "attn_conv_out", "ffn_inp", "ffn_norm", "ffn_conv_in", "ffn_out", "ffn_conv_out",
+        "l_out", "result_norm", "result_output",
+    };
+    return std::find(std::begin(stages), std::end(stages), stage) != std::end(stages);
+}
+
+void sample_stage(std::FILE * trace, const ggml_tensor * tensor, int64_t tokens) {
+    const int64_t count = ggml_nelements(tensor);
+    if (count % tokens != 0) {
+        fail("stage shape does not match the number of tokens");
+    }
+    const int64_t width = count / tokens;
+    constexpr int64_t limit = 128;
+    const int64_t head = std::min(width, limit);
+    const int64_t tail = std::min(width - head, limit);
+    const auto * backend = ggml_backend_buft_name(ggml_backend_buffer_get_type(tensor->buffer));
+    std::fprintf(trace, "%s\t%s\t%s\t%s\t%lld,%lld,%lld,%lld",
+            tensor->name, ggml_op_name(tensor->op), backend, ggml_type_name(tensor->type),
+            (long long) tensor->ne[0], (long long) tensor->ne[1], (long long) tensor->ne[2], (long long) tensor->ne[3]);
+    // Sample all noise positions and the ends of each larger injection batch.
+    const int64_t step = tokens <= 8 ? 1 : tokens - 1;
+    for (int64_t row = 0; row < tokens; row += step) {
+        uint32_t values[2 * limit];
+        ggml_backend_tensor_get(tensor, values, row * width * sizeof(uint32_t), head * sizeof(uint32_t));
+        if (tail) {
+            ggml_backend_tensor_get(tensor, values + head, ((row + 1) * width - tail) * sizeof(uint32_t), tail * sizeof(uint32_t));
+        }
+        for (int64_t i = 0; i < head + tail; ++i) {
+            std::fprintf(trace, "\t%08x", values[i]);
+        }
+    }
+    std::fputc('\n', trace);
+}
+
+struct draft_probe {
+    feature_chunk * chunk;
+    std::FILE * trace;
+    int64_t tokens;
+};
+
+bool probe_stage(ggml_tensor * tensor, bool ask, void * context) {
+    const auto & probe = *static_cast<draft_probe *>(context);
+    if (probe.chunk && !probe.chunk->handled && tensor == probe.chunk->features) {
+        if (!ask) {
+            transfer(*probe.chunk);
+        }
+        return true;
+    }
+    const bool selected = probe.trace && is_stage(tensor, probe.chunk != nullptr);
+    if (!ask && selected) {
+        sample_stage(probe.trace, tensor, probe.tokens);
+    }
+    return selected;
+}
+
+using compute_fn = decltype(&ggml_backend_sched_graph_compute_async);
+
+ggml_status compute_with_probe(compute_fn compute, ggml_backend_sched_t sched, ggml_cgraph * graph,
+        feature_chunk * chunk, const char * stages, int stage_graph, int64_t tokens) {
+    std::unique_ptr<std::FILE, int (*)(std::FILE *)> trace(nullptr, &std::fclose);
+    if (stages) {
+        trace.reset(std::fopen(stages, "a"));
+        if (!trace) {
+            fail("cannot open the draft stage trace");
+        }
+        std::fprintf(trace.get(), "graph\t%d\t%lld\n", stage_graph, (long long) tokens);
+    }
+
+    draft_probe probe = { chunk, trace.get(), tokens };
+    ggml_backend_sched_set_eval_callback(sched, probe_stage, &probe);
+    const auto status = compute(sched, graph);
+    ggml_backend_sched_set_eval_callback(sched, nullptr, nullptr);
+    if (chunk && !chunk->handled && status == GGML_STATUS_SUCCESS) {
+        fail("scheduler did not reach the gathered features");
+    }
+    return status;
 }
 
 } // namespace
 
 extern "C" ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, ggml_cgraph * graph) {
-    using compute_fn = decltype(&ggml_backend_sched_graph_compute_async);
     static auto compute = reinterpret_cast<compute_fn>(dlsym(RTLD_NEXT, "ggml_backend_sched_graph_compute_async"));
     if (!compute) {
         fail("cannot resolve the scheduler entry point");
@@ -92,7 +175,8 @@ extern "C" ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched
     if (done || (!record && !replay) || !ready || access(ready, F_OK) != 0) {
         return compute(sched, graph);
     }
-    if (ggml_graph_get_tensor(graph, "dflash2_lattice")) {
+    const char * stages = std::getenv("LLAMA_SPEC_DRAFT_STAGE_TRACE");
+    if (const auto * lattice = ggml_graph_get_tensor(graph, "dflash2_lattice")) {
         if (chunks == 0 || (replay && (std::fgetc(snapshot.get()) != EOF || std::ferror(snapshot.get())))) {
             fail("incomplete feature snapshot at the first draft");
         }
@@ -101,6 +185,9 @@ extern "C" ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched
         }
         std::fprintf(stderr, "spec draft features: finished %d chunks before the first draft\n", chunks);
         done = true;
+        if (stages) {
+            return compute_with_probe(compute, sched, graph, nullptr, stages, chunks, ggml_nrows(lattice));
+        }
     } else if (auto * features = ggml_graph_get_tensor(graph, "inp_target_features")) {
         if (!snapshot) {
             snapshot.reset(std::fopen(replay ? replay : record, replay ? "rb" : "wb"));
@@ -110,17 +197,11 @@ extern "C" ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched
         }
         feature_chunk chunk = { features, ggml_graph_get_tensor(graph, "inp_pos"), snapshot.get(), replay != nullptr };
         ++chunks;
-        if (std::strcmp(ggml_op_desc(features), "NONE") == 0) {
+        if (features->op == GGML_OP_NONE) {
             transfer(chunk);
-        } else {
-            // Stop after the gathered tensor is written and before its projection reads it.
-            ggml_backend_sched_set_eval_callback(sched, transfer_at_gather, &chunk);
-            const auto status = compute(sched, graph);
-            ggml_backend_sched_set_eval_callback(sched, nullptr, nullptr);
-            if (!chunk.handled && status == GGML_STATUS_SUCCESS) {
-                fail("scheduler did not reach the gathered features");
-            }
-            return status;
+        }
+        if (!chunk.handled || stages) {
+            return compute_with_probe(compute, sched, graph, &chunk, stages, chunks - 1, ggml_nrows(features));
         }
     }
     return compute(sched, graph);

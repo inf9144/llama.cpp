@@ -14,6 +14,7 @@ import tempfile
 import completion_diagnose as diag
 from rocm_build import ROOT, rocm_env
 from rollback_ab import encode, prepare_request
+from target_tensor_diagnose import compare_tensors, read_trace
 
 runner = diag.runner
 CASES = ('baseline', 'candidate')
@@ -108,20 +109,96 @@ def compare(left, right, count):
     return report
 
 
+def build_trace(library, sources, log, build=None):
+    includes = [ROOT / 'include', ROOT / 'ggml/include']
+    if build:
+        # A tensor's operation enum must match the runtime that owns the graph.
+        revision = build.split('-', 1)[1]
+        includes = [library.parent]
+        library.parent.mkdir()
+        headers = ('ggml.h', 'ggml-alloc.h', 'ggml-backend.h', 'ggml-cpu.h', 'ggml-opt.h', 'gguf.h')
+        for header in ('include/llama.h', *(f'ggml/include/{name}' for name in headers)):
+            data = subprocess.check_output(['git', 'show', f'{revision}:{header}'], cwd=ROOT, stderr=log)
+            (library.parent / Path(header).name).write_bytes(data)
+    subprocess.run(['c++', '-std=c++17', '-O2', '-shared', '-fPIC', *(f'-I{path}' for path in includes),
+                    *map(str, sources), '-ldl', '-o', str(library)], stdout=log, stderr=subprocess.STDOUT, check=True)
+
+
+def report_stages(out, source, prior, traces, report):
+    tensors = {}
+    controls = report['stage_controls'] = {}
+    for case in traces:
+        result = report['runs'][case]
+        expected = prior['runs'][case]
+        control = load_trace(source / case / 'verify.jsonl', expected['timings']['draft_n'])
+        replay = compare(control, traces[case], result['usage']['completion_tokens'])
+        first = next(iter(replay['shared_rounds']), None)
+        first_matches = bool(first and replay['anchor_p_delta'] == 0.0
+                             and first['draft_tokens'][0] == first['draft_tokens'][1]
+                             and first['accepted_tokens'][0] == first['accepted_tokens'][1]
+                             and first['target_samples'][0] == first['target_samples'][1]
+                             and not any(first['shared_prefix_draft_q_delta'])
+                             and not any(first['shared_prefix_target_p_delta']))
+        same_output = all(result[key] == expected[key] for key in ('content_sha256', 'usage'))
+        same_counts = all(result['timings'][key] == expected['timings'][key] for key in ('draft_n', 'draft_n_accepted'))
+        controls[case] = dict(first_draft_matches=first_matches, output_matches=same_output,
+                              draft_counters_match=same_counts, first_round=first)
+        tensors[case] = read_trace(out / case / 'draft-stages.tsv')
+        runner.say(f'{case}: {len(tensors[case])} stage tensors, first draft matches previous trace={first_matches}, '
+                   f'completion matches={same_output}, draft counts match={same_counts}')
+
+    left, right = tensors['baseline'], tensors['candidate_frozen']
+    paired = [key for key in left.keys() & right.keys() if left[key]['shape'] == right[key]['shape']]
+    for stage in ('inp_g_embeddings', 'inp_noise_embd', 'result_output'):
+        if not any(key[2] == stage for key in paired):
+            raise ValueError(f'The traces have no common {stage} tensor')
+    differences = compare_tensors(left, right)
+    report['stage_tensors'] = dict(paired=len(paired), differences=differences)
+    if not all(c['first_draft_matches'] for c in controls.values()):
+        raise ValueError('Stage instrumentation changed the first draft. See stage_controls before interpreting tensor differences')
+    first_draft = max(key[0] for key in paired)
+    for description, changes in (
+            ('Injection', [d for d in differences if d['graph'] < first_draft]),
+            ('First draft', [d for d in differences if d['graph'] == first_draft])):
+        if not changes:
+            runner.say(f'{description}: sampled stages agree')
+            continue
+        top = sorted(changes, key=lambda d: d['relative_max'], reverse=True)[:3]
+        for change in [changes[0], *(d for d in top if d != changes[0])]:
+            runner.say(f'{description}, graph {change["graph"]}: {change["name"]} '
+                       f'{change["baseline_device"]}/{change["candidate_device"]}, '
+                       f'{change["changed"]}/{change["samples"]} samples changed, '
+                       f'max abs {change["max_abs_delta"]:.6g}, relative {change["relative_max"]:.3%}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--source-run', type=Path, required=True, help='Completed upstream_ab.py run with short results')
+    source_arg = parser.add_mutually_exclusive_group(required=True)
+    source_arg.add_argument('--source-run', type=Path, help='Completed upstream_ab.py run with short results')
+    source_arg.add_argument('--trace-draft-stages', type=Path, metavar='VERIFY_RUN',
+                            help='Trace tensors for baseline and frozen candidate from a completed feature replay')
     parser.add_argument('--request', type=Path, default=Path('moe-first-request.json'))
     parser.add_argument('--freeze-draft-inputs', action='store_true',
                         help='Replay baseline target features in a second candidate run up to its first draft')
     args = parser.parse_args()
     if runner.port_open():
         parser.error('Port 8080 is occupied')
-    source = (ROOT / args.source_run.expanduser()).resolve()
     out = ROOT / 'results' / f'moe-spec-verify-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}'
     out.mkdir(parents=True)
-    report = dict(complete=False, source_run=str(source), runs={})
+    report = dict(complete=False, runs={})
     try:
+        stage_source = None
+        freeze_inputs = args.freeze_draft_inputs or args.trace_draft_stages is not None
+        if args.trace_draft_stages:
+            stage_source = (ROOT / args.trace_draft_stages.expanduser()).resolve()
+            prior = json.loads((stage_source / 'report.json').read_text())
+            if not prior.get('complete') or not prior.get('frozen_comparison'):
+                raise ValueError('Expected a complete --freeze-draft-inputs trace')
+            source = Path(prior['source_run'])
+            report['stage_source'] = str(stage_source)
+        else:
+            source = (ROOT / args.source_run.expanduser()).resolve()
+        report['source_run'] = str(source)
         original = json.loads((source / 'report.json').read_text())
         if not original.get('complete') or not original.get('pairs', {}).get('short'):
             raise ValueError('Expected a complete short A/B run')
@@ -131,29 +208,38 @@ def main():
             raise ValueError('Request differs from the original A/B workload')
         env = rocm_env(Path(original['sdk']))
         report['builds'] = original['builds']
+        if stage_source and prior['builds'] != original['builds']:
+            raise ValueError('Feature replay does not match the original A/B builds')
         traces = {}
         variants = [(case, case) for case in CASES]
         sources = [Path(__file__).resolve().with_name('spec-verify-trace.cpp')]
-        if args.freeze_draft_inputs:
+        if freeze_inputs:
             variants.append(('candidate_frozen', 'candidate'))
             sources.append(sources[0].with_name('spec-draft-features.cpp'))
             report['feature_chunks'] = {}
+        if stage_source:
+            variants.remove(('candidate', 'candidate'))
         with tempfile.TemporaryDirectory(prefix='spec-verify-trace-') as scratch:
             library = Path(scratch) / 'libspec-verify-trace.so'
             with (out / 'trace-build.log').open('wb') as log:
-                subprocess.run(['c++', '-std=c++17', '-O2', '-shared', '-fPIC', '-I', str(ROOT / 'include'),
-                                '-I', str(ROOT / 'ggml/include'), *map(str, sources), '-ldl', '-o', str(library)],
-                               stdout=log, stderr=subprocess.STDOUT, check=True)
+                if not stage_source:
+                    build_trace(library, sources, log)
+                else:
+                    for _, build_case in variants:
+                        build_trace(Path(scratch) / build_case / library.name, sources, log, original['builds'][build_case])
             for case, build_case in variants:
                 folder = out / case
                 folder.mkdir()
                 frozen = case == 'candidate_frozen'
                 child_env = dict(env)
-                if args.freeze_draft_inputs:
+                if freeze_inputs:
                     key = 'LLAMA_SPEC_DRAFT_FEATURES_REPLAY' if frozen else 'LLAMA_SPEC_DRAFT_FEATURES_RECORD'
                     child_env[key] = str(Path(scratch) / ('baseline.features' if frozen else f'{case}.features'))
+                if stage_source:
+                    child_env['LLAMA_SPEC_DRAFT_STAGE_TRACE'] = str(folder / 'draft-stages.tsv')
                 trace = folder / 'verify.jsonl'
-                launch = trace_launcher((source / f'launch-{build_case}.fish').read_text(), folder, library, trace)
+                preload = Path(scratch) / build_case / library.name if stage_source else library
+                launch = trace_launcher((source / f'launch-{build_case}.fish').read_text(), folder, preload, trace)
                 session = folder / 'server'
                 runner.say(f'{case}: trace one original short request on {original["builds"][build_case]}')
                 with diag.server(ROOT, session, launch, candidate=True, env=child_env, note='DFlash2 verify trace'):
@@ -161,12 +247,12 @@ def main():
                     runner.require_runtime_build(props, original['builds'][build_case])
                     trace.touch()
                     result = runner.send_request(request, session / 'workload', 180)
-                if not frozen:
+                if not frozen and not stage_source:
                     expected = control[build_case]['cold']
                     if any(result[key] != expected[key] for key in ('content_sha256', 'usage')) or any(
                             result['timings'][key] != expected['timings'][key] for key in ('draft_n', 'draft_n_accepted')):
                         raise ValueError(f'{case}: traced output or draft counters differ from the original run')
-                if args.freeze_draft_inputs:
+                if freeze_inputs:
                     log = (session / 'instrumented/trace.log').read_text(errors='replace')
                     chunks = re.search(r'spec draft features: finished ([1-9]\d*) chunks before the first draft', log)
                     if not chunks:
@@ -176,10 +262,17 @@ def main():
                 if len(traces[case]['tokens']) < result['usage']['completion_tokens']:
                     raise ValueError(f'{case}: trace did not cover all generated tokens')
                 report['runs'][case] = result
-                status = 'baseline features replayed through the first draft' if frozen else 'original output reproduced'
+                status = ('draft stages recorded' if stage_source else
+                          'baseline features replayed through the first draft' if frozen else 'original output reproduced')
                 runner.say(f'{case}: {len(traces[case]["rounds"])} verify rounds, {status}')
 
         count = control['baseline']['cold']['usage']['completion_tokens']
+        if stage_source:
+            report['frozen_comparison'] = compare(traces['baseline'], traces['candidate_frozen'], count)
+            report_stages(out, stage_source, prior, traces, report)
+            report['complete'] = True
+            return 0
+
         comparison = report['comparison'] = compare(traces['baseline'], traces['candidate'], count)
         runner.say(f'First different token: {comparison["first_different_token"]}, '
                    f'initial target max probability delta: {comparison["anchor_p_delta"]:.6g}')
@@ -189,7 +282,7 @@ def main():
                        f'accepted {row["accepted_tokens"][0]} / {row["accepted_tokens"][1]}')
             runner.say(f'Shared-prefix probability deltas: draft q={row["shared_prefix_draft_q_delta"]}, '
                        f'target p={row["shared_prefix_target_p_delta"]}')
-        if args.freeze_draft_inputs:
+        if freeze_inputs:
             replay = report['frozen_comparison'] = compare(traces['baseline'], traces['candidate_frozen'], count)
             if not replay['shared_rounds'] or not comparison['shared_rounds']:
                 raise ValueError('The first draft has no shared token prefix')
