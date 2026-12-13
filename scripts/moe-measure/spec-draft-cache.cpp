@@ -30,7 +30,9 @@ void snapshot(llama_context * ctx, const char * mode, int round) {
     const char * path = std::getenv("LLAMA_SPEC_DRAFT_CACHE_FILE");
     const auto mem = llama_get_memory(ctx);
     const std::array<llama_pos, 2> positions = { llama_memory_seq_pos_min(mem, 0), llama_memory_seq_pos_max(mem, 0) };
-    const size_t size = llama_state_seq_get_size(ctx, 0);
+    // Sequence snapshots omit SWA-masked cells. Keep the whole draft context
+    // so the restore retains every cached position.
+    const size_t size = llama_state_get_size(ctx);
     if (!path || positions[0] < 0 || size == 0) {
         fail("missing snapshot path or empty draft cache");
     }
@@ -45,7 +47,7 @@ void snapshot(llama_context * ctx, const char * mode, int round) {
                 std::fgetc(file) != EOF || std::ferror(file) || std::fclose(file) != 0) {
             fail("baseline cache positions or serialized size differ");
         }
-    } else if (llama_state_seq_get_data(ctx, data.data(), size, 0) != size) {
+    } else if (llama_state_get_data(ctx, data.data(), size) != size) {
         fail("could not read draft cache");
     }
 
@@ -55,9 +57,14 @@ void snapshot(llama_context * ctx, const char * mode, int round) {
                 std::fwrite(data.data(), 1, size, file) != size || std::fclose(file) != 0) {
             fail("could not write draft cache snapshot");
         }
-    } else if (llama_state_seq_set_data(ctx, data.data(), size, 0) != size ||
-            llama_memory_seq_pos_min(mem, 0) != positions[0] || llama_memory_seq_pos_max(mem, 0) != positions[1]) {
-        fail("could not restore the draft cache with identical positions");
+    } else {
+        const size_t restored = llama_state_set_data(ctx, data.data(), size);
+        const std::array<llama_pos, 2> after = { llama_memory_seq_pos_min(mem, 0), llama_memory_seq_pos_max(mem, 0) };
+        if (restored != size || after != positions) {
+            std::fprintf(stderr, "spec draft cache: restored %zu/%zu bytes, positions %d..%d expected %d..%d\n",
+                    restored, size, after[0], after[1], positions[0], positions[1]);
+            fail("could not restore the draft cache with identical positions");
+        }
     }
     std::fprintf(stderr, "spec draft cache: round=%d mode=%s positions=%d..%d bytes=%zu\n",
             round, mode, positions[0], positions[1], size);
