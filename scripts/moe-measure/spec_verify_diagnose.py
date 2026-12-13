@@ -18,6 +18,8 @@ from target_tensor_diagnose import compare_tensors, read_trace
 
 runner = diag.runner
 CASES = ('baseline', 'candidate')
+# Two FP32 epsilons at p=1 cover last-bit rounding and decimal serialization.
+STAGE_PROBABILITY_TOLERANCE = 2 ** -22
 
 
 def trace_launcher(source, folder, library, trace):
@@ -133,18 +135,18 @@ def report_stages(out, source, prior, traces, report):
         control = load_trace(source / case / 'verify.jsonl', expected['timings']['draft_n'])
         replay = compare(control, traces[case], result['usage']['completion_tokens'])
         first = next(iter(replay['shared_rounds']), None)
-        first_matches = bool(first and replay['anchor_p_delta'] == 0.0
-                             and first['draft_tokens'][0] == first['draft_tokens'][1]
-                             and first['accepted_tokens'][0] == first['accepted_tokens'][1]
-                             and first['target_samples'][0] == first['target_samples'][1]
-                             and not any(first['shared_prefix_draft_q_delta'])
-                             and not any(first['shared_prefix_target_p_delta']))
+        same_tokens = bool(first and all(first[key][0] == first[key][1]
+                                         for key in ('draft_tokens', 'accepted_tokens', 'target_samples')))
+        delta = max([replay['anchor_p_delta'], *first['shared_prefix_draft_q_delta'],
+                     *first['shared_prefix_target_p_delta']]) if first else None
         same_output = all(result[key] == expected[key] for key in ('content_sha256', 'usage'))
         same_counts = all(result['timings'][key] == expected['timings'][key] for key in ('draft_n', 'draft_n_accepted'))
-        controls[case] = dict(first_draft_matches=first_matches, output_matches=same_output,
-                              draft_counters_match=same_counts, first_round=first)
+        accepted = same_tokens and delta <= STAGE_PROBABILITY_TOLERANCE and same_output and same_counts
+        controls[case] = dict(first_draft_matches=same_tokens and delta == 0.0,
+                              max_probability_delta=delta, control_passed=accepted,
+                              output_matches=same_output, draft_counters_match=same_counts, first_round=first)
         tensors[case] = read_trace(out / case / 'draft-stages.tsv')
-        runner.say(f'{case}: {len(tensors[case])} stage tensors, first draft matches previous trace={first_matches}, '
+        runner.say(f'{case}: {len(tensors[case])} stage tensors, first-round probability delta={delta}, '
                    f'completion matches={same_output}, draft counts match={same_counts}')
 
     left, right = tensors['baseline'], tensors['candidate_frozen']
@@ -154,8 +156,8 @@ def report_stages(out, source, prior, traces, report):
             raise ValueError(f'The traces have no common {stage} tensor')
     differences = compare_tensors(left, right)
     report['stage_tensors'] = dict(paired=len(paired), differences=differences)
-    if not all(c['first_draft_matches'] for c in controls.values()):
-        raise ValueError('Stage instrumentation changed the first draft. See stage_controls before interpreting tensor differences')
+    if not all(c['control_passed'] for c in controls.values()):
+        raise ValueError('Draft-stage control failed. See stage_controls before interpreting tensor differences')
     first_draft = max(key[0] for key in paired)
     for description, changes in (
             ('Injection', [d for d in differences if d['graph'] < first_draft]),
@@ -237,6 +239,7 @@ def main():
                     child_env[key] = str(Path(scratch) / ('baseline.features' if frozen else f'{case}.features'))
                 if stage_source:
                     child_env['LLAMA_SPEC_DRAFT_STAGE_TRACE'] = str(folder / 'draft-stages.tsv')
+                    child_env['LLAMA_SPEC_DRAFT_PROJECTION'] = str(Path(scratch) / 'projection.bin')
                 trace = folder / 'verify.jsonl'
                 preload = Path(scratch) / build_case / library.name if stage_source else library
                 launch = trace_launcher((source / f'launch-{build_case}.fish').read_text(), folder, preload, trace)
@@ -258,6 +261,11 @@ def main():
                     if not chunks:
                         raise ValueError(f'{case}: missing completed feature snapshot in the server log')
                     report['feature_chunks'][case] = int(chunks[1])
+                    if stage_source and frozen:
+                        match = re.search(r'^spec draft projection: (\{.*\})$', log, re.M)
+                        if not match:
+                            raise ValueError('Missing draft projection replay in the server log')
+                        report['projection'] = json.loads(match[1])
                 traces[case] = load_trace(trace, result['timings']['draft_n'])
                 if len(traces[case]['tokens']) < result['usage']['completion_tokens']:
                     raise ValueError(f'{case}: trace did not cover all generated tokens')
@@ -270,6 +278,14 @@ def main():
         if stage_source:
             report['frozen_comparison'] = compare(traces['baseline'], traces['candidate_frozen'], count)
             report_stages(out, stage_source, prior, traces, report)
+            p = report['projection']
+            runner.say(f'First draft projection ({p["weight_type"]}): '
+                       f'input delta={p["input_delta"]:.6g}, native output delta={p["native_output_delta"]:.6g}, '
+                       f'output delta with identical inputs={p["frozen_output_delta"]:.6g}, '
+                       f'replay control delta={p["replay_control_delta"]:.6g}')
+            if p['weight_type'] == 'q8_0':
+                runner.say(f'Reference Q8_1 on the captured inputs: {p["reference_q8_1_code_changes"]} changed codes, '
+                           f'{p["reference_q8_1_scale_changes"]} changed scales')
             report['complete'] = True
             return 0
 

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string_view>
 #include <vector>
@@ -115,17 +116,143 @@ void sample_stage(std::FILE * trace, const ggml_tensor * tensor, int64_t tokens)
     std::fputc('\n', trace);
 }
 
+float max_delta(const std::vector<float> & a, const std::vector<float> & b) {
+    float delta = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            fail("non-finite draft projection value");
+        }
+        delta = std::max(delta, std::fabs(a[i] - b[i]));
+    }
+    return delta;
+}
+
+std::array<size_t, 2> reference_q8_1_changes(const std::vector<float> & a, const std::vector<float> & b) {
+    constexpr size_t block = 32;
+    std::array<size_t, 2> changes{};
+    for (size_t i = 0; i < a.size(); i += block) {
+        const auto scale = [i](const std::vector<float> & values) {
+            float amax = 0.0f;
+            for (size_t j = i; j < i + block; ++j) {
+                amax = std::max(amax, std::fabs(values[j]));
+            }
+            return amax / 127.0f;
+        };
+        const float da = scale(a);
+        const float db = scale(b);
+        changes[1] += ggml_fp32_to_fp16(da) != ggml_fp32_to_fp16(db);
+        for (size_t j = i; j < i + block; ++j) {
+            const float qa = da == 0.0f ? 0.0f : std::round(a[j] / da);
+            const float qb = db == 0.0f ? 0.0f : std::round(b[j] / db);
+            changes[0] += qa != qb;
+        }
+    }
+    return changes;
+}
+
+void probe_projection(ggml_backend_t backend, const ggml_tensor * node, const char * path, bool replay) {
+    const auto * weights = node->src[0];
+    const auto * input = node->src[1];
+    if (!backend || input->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32 ||
+            !ggml_is_matrix(input) || !ggml_is_matrix(node) ||
+            !ggml_is_contiguous(input) || !ggml_is_contiguous(node)) {
+        fail("unsupported projection layout");
+    }
+    const std::array<int64_t, 4> shape = { weights->type, input->ne[0], input->ne[1], node->ne[0] };
+    std::vector<float> x(ggml_nelements(input)), y(ggml_nelements(node));
+    ggml_backend_tensor_get(input, x.data(), 0, ggml_nbytes(input));
+    ggml_backend_tensor_get(node, y.data(), 0, ggml_nbytes(node));
+    std::unique_ptr<std::FILE, int (*)(std::FILE *)> file(std::fopen(path, replay ? "rb" : "wb"), &std::fclose);
+    if (!file) {
+        fail("cannot open the projection snapshot");
+    }
+    if (!replay) {
+        if (std::fwrite(shape.data(), sizeof(shape[0]), shape.size(), file.get()) != shape.size() ||
+                std::fwrite(x.data(), sizeof(float), x.size(), file.get()) != x.size() ||
+                std::fwrite(y.data(), sizeof(float), y.size(), file.get()) != y.size() ||
+                std::fflush(file.get()) != 0) {
+            fail("cannot write the projection snapshot");
+        }
+        return;
+    }
+    std::array<int64_t, 4> saved_shape;
+    std::vector<float> x_baseline(x.size()), y_baseline(y.size());
+    if (std::fread(saved_shape.data(), sizeof(saved_shape[0]), saved_shape.size(), file.get()) != saved_shape.size() ||
+            saved_shape != shape ||
+            std::fread(x_baseline.data(), sizeof(float), x.size(), file.get()) != x.size() ||
+            std::fread(y_baseline.data(), sizeof(float), y.size(), file.get()) != y.size() ||
+            std::fgetc(file.get()) != EOF || std::ferror(file.get())) {
+        fail("projection snapshot does not match the candidate");
+    }
+
+    // Reuse the live weights and the selected backend with separate input and output buffers.
+    constexpr size_t graph_size = 8;
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+        ggml_init({ 2 * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true }), &ggml_free);
+    if (!ctx) {
+        fail("cannot create the projection graph");
+    }
+    auto * replay_x = ggml_dup_tensor(ctx.get(), input);
+    auto * replay_y = ggml_dup_tensor(ctx.get(), node);
+    replay_y->op = node->op;
+    replay_y->flags |= GGML_TENSOR_FLAG_COMPUTE;
+    std::memcpy(replay_y->op_params, node->op_params, sizeof(node->op_params));
+    std::copy(std::begin(node->src), std::end(node->src), std::begin(replay_y->src));
+    replay_y->src[1] = replay_x;
+    auto * graph = ggml_new_graph_custom(ctx.get(), graph_size, false);
+    ggml_graph_add_node(graph, replay_y);
+    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer(
+            ggml_backend_alloc_ctx_tensors(ctx.get(), backend), &ggml_backend_buffer_free);
+    if (!buffer) {
+        fail("cannot allocate projection buffers");
+    }
+    std::vector<float> result(y.size());
+    const auto compute = [&](const std::vector<float> & values) {
+        ggml_backend_tensor_set(replay_x, values.data(), 0, ggml_nbytes(replay_x));
+        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+            fail("projection replay failed");
+        }
+        ggml_backend_tensor_get(replay_y, result.data(), 0, ggml_nbytes(replay_y));
+    };
+    compute(x);
+    const float replay_delta = max_delta(y, result);
+    compute(x_baseline);
+    const float input_delta = max_delta(x_baseline, x);
+    const float native_delta = max_delta(y_baseline, y);
+    const float frozen_delta = max_delta(y_baseline, result);
+    std::array<size_t, 2> q8_changes{};
+    if (weights->type == GGML_TYPE_Q8_0 && input->ne[0] % 32 == 0) {
+        q8_changes = reference_q8_1_changes(x_baseline, x);
+    }
+    std::fprintf(stderr, "spec draft projection: {\"weight_type\":\"%s\",\"input_delta\":%.9g,"
+            "\"native_output_delta\":%.9g,\"replay_control_delta\":%.9g,\"frozen_output_delta\":%.9g,"
+            "\"reference_q8_1_code_changes\":%zu,\"reference_q8_1_scale_changes\":%zu}\n",
+            ggml_type_name(weights->type), input_delta, native_delta, replay_delta, frozen_delta, q8_changes[0], q8_changes[1]);
+}
+
 struct draft_probe {
     feature_chunk * chunk;
     std::FILE * trace;
     int64_t tokens;
+    ggml_tensor * projection;
+    ggml_backend_sched_t sched;
+    const char * projection_path;
+    bool replay;
+    bool projection_handled = false;
 };
 
 bool probe_stage(ggml_tensor * tensor, bool ask, void * context) {
-    const auto & probe = *static_cast<draft_probe *>(context);
+    auto & probe = *static_cast<draft_probe *>(context);
     if (probe.chunk && !probe.chunk->handled && tensor == probe.chunk->features) {
         if (!ask) {
             transfer(*probe.chunk);
+        }
+        return true;
+    }
+    if (tensor == probe.projection) {
+        if (!ask) {
+            probe_projection(ggml_backend_sched_get_tensor_backend(probe.sched, tensor), tensor, probe.projection_path, probe.replay);
+            probe.projection_handled = true;
         }
         return true;
     }
@@ -139,7 +266,8 @@ bool probe_stage(ggml_tensor * tensor, bool ask, void * context) {
 using compute_fn = decltype(&ggml_backend_sched_graph_compute_async);
 
 ggml_status compute_with_probe(compute_fn compute, ggml_backend_sched_t sched, ggml_cgraph * graph,
-        feature_chunk * chunk, const char * stages, int stage_graph, int64_t tokens) {
+        feature_chunk * chunk, const char * stages, int stage_graph, int64_t tokens,
+        const char * projection_path = nullptr, bool replay = false) {
     std::unique_ptr<std::FILE, int (*)(std::FILE *)> trace(nullptr, &std::fclose);
     if (stages) {
         trace.reset(std::fopen(stages, "a"));
@@ -149,12 +277,27 @@ ggml_status compute_with_probe(compute_fn compute, ggml_backend_sched_t sched, g
         std::fprintf(trace.get(), "graph\t%d\t%lld\n", stage_graph, (long long) tokens);
     }
 
-    draft_probe probe = { chunk, trace.get(), tokens };
+    ggml_tensor * projection = nullptr;
+    if (projection_path) {
+        auto ** nodes = ggml_graph_nodes(graph);
+        auto ** end = nodes + ggml_graph_n_nodes(graph);
+        auto ** match = std::find_if(nodes, end, [](const ggml_tensor * node) {
+            return node->op == GGML_OP_MUL_MAT && std::strcmp(node->src[0]->name, "blk.0.attn_conv_proj.weight") == 0;
+        });
+        if (match == end) {
+            fail("first draft has no layer-zero attention convolution projection");
+        }
+        projection = *match;
+    }
+    draft_probe probe = { chunk, trace.get(), tokens, projection, sched, projection_path, replay };
     ggml_backend_sched_set_eval_callback(sched, probe_stage, &probe);
     const auto status = compute(sched, graph);
     ggml_backend_sched_set_eval_callback(sched, nullptr, nullptr);
     if (chunk && !chunk->handled && status == GGML_STATUS_SUCCESS) {
         fail("scheduler did not reach the gathered features");
+    }
+    if (projection && !probe.projection_handled && status == GGML_STATUS_SUCCESS) {
+        fail("scheduler did not reach the draft projection");
     }
     return status;
 }
@@ -186,7 +329,8 @@ extern "C" ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched
         std::fprintf(stderr, "spec draft features: finished %d chunks before the first draft\n", chunks);
         done = true;
         if (stages) {
-            return compute_with_probe(compute, sched, graph, nullptr, stages, chunks, ggml_nrows(lattice));
+            return compute_with_probe(compute, sched, graph, nullptr, stages, chunks, ggml_nrows(lattice),
+                    std::getenv("LLAMA_SPEC_DRAFT_PROJECTION"), replay != nullptr);
         }
     } else if (auto * features = ggml_graph_get_tensor(graph, "inp_target_features")) {
         if (!snapshot) {
