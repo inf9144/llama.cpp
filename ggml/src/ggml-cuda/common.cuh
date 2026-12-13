@@ -531,24 +531,6 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
 #if defined(GGML_USE_HIP)
     if constexpr (width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
         static_assert(width >= 2 && width <= 64 && (width & (width - 1)) == 0, "width must be a power of two between 2 and 64");
-#if defined(RDNA3_0)
-        // Keep the FP32 XOR butterfly order of the gfx11 inference kernels.
-        if constexpr (std::is_same_v<T, float> && width <= 32) {
-            if constexpr (width == 32) {
-                x += ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
-            }
-            if constexpr (width >= 16) {
-                x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(x);
-            }
-            if constexpr (width >= 8) {
-                x += ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP4>(x);
-            }
-            if constexpr (width >= 4) {
-                x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x);
-            }
-            return x + ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x);
-        }
-#endif
         x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x);
         if constexpr (width >= 4) {
             x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x);

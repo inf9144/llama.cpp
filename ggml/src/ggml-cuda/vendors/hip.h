@@ -349,7 +349,6 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
 #define GGML_HIP_DPP_WAVE_ROR_1      0x13c // wave_ror:1
 
 // DS swizzle mask codes.
-#define GGML_HIP_SWIZZLE_SWAP4       0x101F // XOR4 within each 32-lane group
 #define GGML_HIP_SWIZZLE_SWAP16      0x401F // XOR16 within each 32-lane group
 
 // Lanes excluded from the DPP operation (row_mask, out-of-bounds) receive a fallback value: x, or 0 when mask_fallback_is_x is false.
