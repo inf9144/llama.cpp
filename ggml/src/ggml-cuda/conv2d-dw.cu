@@ -79,6 +79,31 @@ struct cwhn_layout {
     }
 };
 
+#if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
+template <typename T>
+static __global__ void conv1d_dw_kernel(const float * __restrict__ input, const T * __restrict__ kernel,
+        float * __restrict__ output, int total, int in_w, int out_w, int kernel_w, int dilation, int channels) {
+#pragma clang fp contract(off) reassociate(off)
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+
+    const int row = idx / out_w;
+    const int pos = idx % out_w;
+    const float * x = input + int64_t(row)*in_w + pos;
+    const T * w = kernel + (row % channels)*kernel_w;
+
+    // PLE previously rounded each multiply before accumulating the taps in order.
+    float sum = x[0]*ggml_cuda_cast<float>(w[0]);
+    for (int tap = 1; tap < kernel_w; ++tap) {
+        const float term = x[tap*dilation]*ggml_cuda_cast<float>(w[tap]);
+        sum += term;
+    }
+    output[idx] = sum;
+}
+#endif
+
 template <typename T, typename Layout>
 __global__ void conv2d_dw_kernel(const float * __restrict__ input, const T * __restrict__ kernel, float * __restrict__ output,
                                  const int in_w, const int in_h, const int out_w, const int out_h,
@@ -148,6 +173,20 @@ void ggml_cuda_op_conv2d_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 
     const int total  = batches * channels * out_h * out_w;
     const int blocks = (total + CUDA_CONV2D_DW_BLOCK_SIZE - 1) / CUDA_CONV2D_DW_BLOCK_SIZE;
+
+#if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
+    if (in_h == 1 && kernel_h == 1 && stride_x == 1 && stride_y == 1 && padding_x == 0 && padding_y == 0 &&
+            ggml_is_contiguous(input) && ggml_is_contiguous(kernel)) {
+        if (kernel->type == GGML_TYPE_F16) {
+            conv1d_dw_kernel<half><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
+                x_d, (const half *) w_d, y_d, total, in_w, out_w, kernel_w, dilation_x, channels);
+        } else {
+            conv1d_dw_kernel<float><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
+                x_d, (const float *) w_d, y_d, total, in_w, out_w, kernel_w, dilation_x, channels);
+        }
+        return;
+    }
+#endif
 
     if (ggml_is_contiguous(input)) {
         if (kernel->type == GGML_TYPE_F16) {

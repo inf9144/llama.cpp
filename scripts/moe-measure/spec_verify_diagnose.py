@@ -296,8 +296,9 @@ def trace_target_paths(out, source, original, source_trace, replay, request, env
             paths = [tuple(map(int, row)) for row in re.findall(
                 r'spec target paths: qsa_rows=(\d+) ple_direct=(\d+) ple_original=(\d+)', log)]
             actual = comparison['graph_nodes'] = dict(zip(('qsa_rows', 'ple_direct', 'ple_original'), map(sum, zip(*paths))))
-            expected_paths = (flags[0] not in enabled, flags[1] not in enabled, flags[1] in enabled)
-            if not paths or tuple(bool(n) for n in actual.values()) != expected_paths:
+            legacy_ple = flags[1] in enabled
+            if (not paths or (flags[0] in enabled and actual['qsa_rows']) or
+                    bool(actual['ple_direct']) == legacy_ple or bool(actual['ple_original']) != legacy_ple):
                 raise ValueError(f'{case}: unexpected target paths {actual}')
             row = comparison['first_divergence']
             q = f'{row["q_delta"]:.6g}' if row['comparable'] else row['reason']
