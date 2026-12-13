@@ -256,6 +256,93 @@ def compare_target_path(baseline, trace, expected, result, divergence):
                 first_divergence=compare_draft_row(baseline, trace, divergence['round'], divergence['position']))
 
 
+def emission_divergence(baseline, candidate, count):
+    first = diag.first_difference(baseline['tokens'][:count], candidate['tokens'][:count])
+    if first is None:
+        raise ValueError('The reference traces emitted identical tokens')
+    for index, (left, right) in enumerate(zip(baseline['rounds'], candidate['rounds']), 1):
+        prefix = len(left['prefix'])
+        if left['prefix'] != right['prefix']:
+            break
+        if prefix <= first < prefix + min(len(left['accepted']), len(right['accepted'])):
+            row = compare_draft_row(baseline, candidate, index, first - prefix)
+            if row['comparable'] and row['p_delta'] is not None:
+                return dict(round=index, position=first - prefix, first_different_token=first)
+            break
+    raise ValueError('The first emitted difference has no shared verify round and draft prefix')
+
+
+def require_same_request(expected, result, case):
+    if (any(expected[key] != result[key] for key in ('content_sha256', 'usage'))
+            or any(expected['timings'][key] != result['timings'][key] for key in ('draft_n', 'draft_n_accepted'))):
+        raise ValueError(f'{case}: completion or draft counters differ from the reference request')
+
+
+def replay_draft_cache(out, source, original, ple_source, request, env, report):
+    # Reuse the PLE trace when its output also matches the new direct kernel's A/B.
+    prior = json.loads((ple_source / 'report.json').read_text())
+    baseline_source = Path(prior['divergence_source'])
+    control = original['pairs']['short'][0]
+    archived = {}
+    for case, folder, trace_case in (('baseline', baseline_source, 'baseline'), ('candidate', ple_source, 'original-ple')):
+        require_same_request(control[case]['cold'], prior['runs'][trace_case], f'archived {case}')
+        archived[case] = load_trace(folder / trace_case / 'verify.jsonl', prior['runs'][trace_case]['timings']['draft_n'])
+
+    expected = control['baseline']['cold']
+    count = expected['usage']['completion_tokens']
+    baseline, candidate = archived['baseline'], archived['candidate']
+    divergence = report['divergence'] = emission_divergence(baseline, candidate, count)
+    round_number, position = divergence['round'], divergence['position']
+    comparisons = report['cache_replays'] = {
+        'native': compare_target_path(baseline, candidate, expected, control['candidate']['cold'], divergence),
+    }
+    runner.say(f'Output token {divergence["first_different_token"] + 1}, verify round {round_number}, '
+               f'draft position {position + 1}')
+    sources = [Path(__file__).resolve().with_name(name) for name in ('spec-verify-trace.cpp', 'spec-draft-cache.cpp')]
+    with tempfile.TemporaryDirectory(prefix='spec-draft-cache-') as scratch:
+        scratch = Path(scratch)
+        name = 'libspec-verify-trace.so'
+        with (out / 'trace-build.log').open('wb') as log:
+            for case in CASES:
+                build_trace(scratch / case / name, sources, log, original['builds'][case])
+        for label, case, mode in (('baseline', 'baseline', 'record'),
+                                  ('candidate_self', 'candidate', 'self'),
+                                  ('candidate_reference', 'candidate', 'reference')):
+            folder = out / label
+            folder.mkdir()
+            child_env = dict(env, LLAMA_SPEC_DRAFT_CACHE_MODE=mode, LLAMA_SPEC_DRAFT_ROUNDS=str(round_number),
+                             LLAMA_SPEC_DRAFT_CACHE_FILE=str(scratch / 'draft.cache'))
+            launch = (source / f'launch-{case}.fish').read_text()
+            result, path = trace_request(folder, launch, scratch / case / name, child_env, original['builds'][case],
+                                         request, label)
+            trace = load_trace(path, result['timings']['draft_n'])
+            if len(trace['tokens']) < result['usage']['completion_tokens']:
+                raise ValueError(f'{label}: trace did not cover all generated tokens')
+            report['runs'][label] = result
+            log = (folder / 'server/instrumented/trace.log').read_text(errors='replace')
+            if f'spec draft cache: round={round_number} mode={mode} ' not in log:
+                raise ValueError(f'{label}: draft cache snapshot was not applied')
+            comparisons[label] = compare_target_path(baseline, trace, expected, result, divergence)
+            if mode != 'reference':
+                known = archived[case]
+                check = compare_draft_row(known, trace, round_number, position)
+                matches = (check['comparable'] and check['p_delta'] is not None
+                           and max(check['q_delta'], check['p_delta']) <= STAGE_PROBABILITY_TOLERANCE
+                           and check['draft_tokens'][0] == check['draft_tokens'][1]
+                           and check['accepted_tokens'][0] == check['accepted_tokens'][1])
+                comparisons[label]['snapshot_control'] = dict(matches=matches, **check)
+                if mode == 'record' and (not matches or trace['tokens'][:count] != known['tokens'][:count]):
+                    raise ValueError(f'{label}: cache snapshot control changed the verify trace')
+                if mode == 'self':
+                    runner.say(f'{label}: restore control matches={matches}, q delta={check.get("q_delta")}')
+            row = comparisons[label]['first_divergence']
+            if row['comparable']:
+                runner.say(f'{label}: q delta={row["q_delta"]:.6g}, p delta={row["p_delta"]}, '
+                           f'probabilities={row["token_probabilities"]}, accepted={row["accepted_tokens"]}')
+            else:
+                runner.say(f'{label}: {row["reason"]}')
+
+
 def trace_target_paths(out, source, original, source_trace, replay, request, env, report):
     if not replay.get('complete') or not replay.get('first_divergence_replays') or replay['builds'] != original['builds']:
         raise ValueError('Expected a complete --trace-first-divergence run on the original builds')
@@ -323,7 +410,11 @@ def main():
     parser.add_argument('--request', type=Path, default=Path('moe-first-request.json'))
     parser.add_argument('--freeze-draft-inputs', action='store_true',
                         help='Replay baseline target features in a second candidate run up to its first draft')
+    parser.add_argument('--replay-draft-cache', type=Path, metavar='TARGET_PATHS_RUN',
+                        help='With --source-run, replace the draft KV state at the first differing emitted token')
     args = parser.parse_args()
+    if args.replay_draft_cache and (not args.source_run or args.freeze_draft_inputs):
+        parser.error('--replay-draft-cache requires --source-run and a native short A/B request')
     if runner.port_open():
         parser.error('Port 8080 is occupied')
     out = ROOT / 'results' / f'moe-spec-verify-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}'
@@ -365,6 +456,12 @@ def main():
             raise ValueError('Request differs from the original A/B workload')
         env = rocm_env(Path(original['sdk']))
         report['builds'] = original['builds']
+        if args.replay_draft_cache:
+            ple_source = (ROOT / args.replay_draft_cache.expanduser()).resolve()
+            report['cache_replay_source'] = str(ple_source)
+            replay_draft_cache(out, source, original, ple_source, request, env, report)
+            report['complete'] = True
+            return 0
         if args.trace_target_paths:
             trace_target_paths(out, source, original, source_trace, replay, request, env, report)
             report['complete'] = True
@@ -411,10 +508,7 @@ def main():
                 result, trace = trace_request(folder, (source / f'launch-{build_case}.fish').read_text(),
                                               preload, child_env, original['builds'][build_case], request, case)
                 if not frozen and not stage_source:
-                    expected = control[build_case]['cold']
-                    if any(result[key] != expected[key] for key in ('content_sha256', 'usage')) or any(
-                            result['timings'][key] != expected['timings'][key] for key in ('draft_n', 'draft_n_accepted')):
-                        raise ValueError(f'{case}: traced output or draft counters differ from the original run')
+                    require_same_request(control[build_case]['cold'], result, case)
                 if freeze_inputs:
                     log = (session / 'instrumented/trace.log').read_text(errors='replace')
                     end_marker = 'the first draft' if rounds == 1 else f'draft round {rounds}'
