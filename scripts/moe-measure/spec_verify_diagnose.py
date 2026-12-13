@@ -5,6 +5,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import shlex
@@ -464,6 +465,84 @@ def replay_cache_features(out, source, original, cache_source, prior, request, e
                 raise ValueError(f'{label}: the feature replay ended before the selected round')
 
 
+def measure_feature_error(log, layers, chunks):
+    rows = re.findall(r'^spec target features: (\d+) (\d+) (\d+) (\S+) (\S+) (\S+)$', log, re.M)
+    if [int(row[0]) for row in rows] != list(range(len(layers))) * chunks:
+        raise ValueError('The feature comparison did not cover all layers and prompt chunks')
+    result = {}
+    for index, layer in enumerate(layers):
+        samples = rows[index::len(layers)]
+        error = sum(float(sample[3]) for sample in samples)
+        norm = sum(float(sample[4]) for sample in samples)
+        result[layer] = dict(rows=sum(int(s[1]) for s in samples), changed=sum(int(s[2]) for s in samples),
+                             relative_l2=math.sqrt(error / norm) if norm else None,
+                             max_abs=max(float(s[5]) for s in samples))
+    return result
+
+
+def probe_target_fusions(out, source, original, prior, request, env, report):
+    if (not prior.get('complete') or not prior.get('feature_replays', {}).get('candidate_features', {}).get('history_matches')
+            or prior['builds'] != original['builds']):
+        raise ValueError('Expected a complete --replay-cache-with-fixed-history run on the original builds')
+    divergence = report['divergence'] = prior['divergence']
+    original_cases = original['pairs']['short'][0]
+    comparisons = report['target_fusions'] = {}
+    sources = [Path(__file__).with_name(name) for name in ('spec-verify-trace.cpp', 'spec-draft-features.cpp')]
+    with tempfile.TemporaryDirectory(prefix='spec-target-fusions-') as scratch:
+        scratch = Path(scratch)
+        library = 'libspec-verify-trace.so'
+        with (out / 'trace-build.log').open('wb') as log:
+            build_trace(scratch / 'baseline' / library, sources, log, original['builds']['baseline'])
+            build_trace(scratch / 'candidate' / library, [*sources, sources[0].with_name('spec-target-fusions.cpp')],
+                        log, original['builds']['candidate'])
+        tape = str(scratch / 'baseline.features')
+        for label in ('baseline', 'native', 'gdn-conv', 'hc-post', 'hc-norm-placement'):
+            case = 'baseline' if label == 'baseline' else 'candidate'
+            folder = out / label
+            folder.mkdir()
+            child_env = dict(env, LLAMA_SPEC_DRAFT_ROUNDS='1')
+            if case == 'baseline':
+                child_env['LLAMA_SPEC_DRAFT_FEATURES_RECORD'] = tape
+            else:
+                child_env.update(LLAMA_SPEC_DRAFT_FEATURES_REPLAY=tape, LLAMA_SPEC_DRAFT_COMPARE_LAYERS=str(len(layers)))
+                if label != 'native':
+                    child_env['LLAMA_SPEC_TARGET_FUSION'] = label
+            result, path = trace_request(folder, (source / f'launch-{case}.fish').read_text(), scratch / case / library,
+                                         child_env, original['builds'][case], request, label)
+            report['runs'][label] = result
+            trace = load_trace(path, result['timings']['draft_n'])
+            if len(trace['tokens']) < result['usage']['completion_tokens']:
+                raise ValueError(f'{label}: trace did not cover all generated tokens')
+            log = (folder / 'server/instrumented/trace.log').read_text(errors='replace')
+            marker = re.search(r'spec draft features: finished ([1-9]\d*) chunks before the first draft', log)
+            if not marker:
+                raise ValueError(f'{label}: missing completed prompt feature capture in the server log')
+            if label in ('baseline', 'native'):
+                require_same_request(original_cases[case]['cold'], result, label)
+            if case == 'baseline':
+                expected, baseline, chunks = result, trace, int(marker[1])
+                match = re.search(r'DFlash extract_layers = (\[[\d, ]+\])', log)
+                if not match:
+                    raise ValueError('Missing the DFlash target layers in the baseline log')
+                layers = report['target_layers'] = json.loads(match[1])
+                runner.say(f'Compare {chunks} prompt feature chunks from target layers {layers}')
+                continue
+            if int(marker[1]) != chunks:
+                raise ValueError(f'{label}: prompt chunk count differs from the baseline')
+            entry = comparisons[label] = compare_target_path(baseline, trace, expected, result, divergence)
+            entry['prompt_features'] = measure_feature_error(log, layers, chunks)
+            entry['bypassed'] = log.count(f'spec target fusions: bypassed {label}\n')
+            errors = ', '.join(f'{layer}={value["relative_l2"]:.3%}' for layer, value in entry['prompt_features'].items()
+                               if value["relative_l2"] is not None)
+            row = entry['first_divergence']
+            q = f'{row["q_delta"]:.6g}' if row['comparable'] else row['reason']
+            first = entry['first_different_token']
+            t = result['timings']
+            runner.say(f'{label}: bypassed {entry["bypassed"]}; prompt feature error {errors}; '
+                       f'round {divergence["round"]} q delta={q}; first different output token={first + 1 if first is not None else "none"}; '
+                       f'{t["draft_n_accepted"]}/{t["draft_n"]} drafts accepted')
+
+
 def trace_target_paths(out, source, original, source_trace, replay, request, env, report):
     if not replay.get('complete') or not replay.get('first_divergence_replays') or replay['builds'] != original['builds']:
         raise ValueError('Expected a complete --trace-first-divergence run on the original builds')
@@ -532,6 +611,8 @@ def main():
                             help='Rebuild the candidate draft cache with baseline target features through the same verify round')
     source_arg.add_argument('--replay-cache-with-fixed-history', type=Path, metavar='FEATURE_REPLAY_RUN',
                             help='Repeat the feature replay with the earlier candidate proposals and probabilities held fixed')
+    source_arg.add_argument('--probe-target-fusions', type=Path, metavar='FIXED_HISTORY_RUN',
+                            help='Compare prompt features while bypassing individual target fusion and placement changes')
     parser.add_argument('--request', type=Path, default=Path('moe-first-request.json'))
     parser.add_argument('--freeze-draft-inputs', action='store_true',
                         help='Replay baseline target features in a second candidate run up to its first draft')
@@ -570,6 +651,11 @@ def main():
             replay = json.loads((source_trace / 'report.json').read_text())
             source = Path(replay['source_run'])
             report['divergence_source'] = str(source_trace)
+        elif args.probe_target_fusions:
+            target_source = (ROOT / args.probe_target_fusions.expanduser()).resolve()
+            prior = json.loads((target_source / 'report.json').read_text())
+            source = Path(prior['source_run'])
+            report['target_probe_source'] = str(target_source)
         elif args.replay_cache_features or args.replay_cache_with_fixed_history:
             if args.replay_cache_with_fixed_history:
                 history_source = (ROOT / args.replay_cache_with_fixed_history.expanduser()).resolve()
@@ -606,6 +692,10 @@ def main():
             return 0
         if args.replay_cache_features or args.replay_cache_with_fixed_history:
             replay_cache_features(out, source, original, cache_source, prior, request, env, report, history)
+            report['complete'] = True
+            return 0
+        if args.probe_target_fusions:
+            probe_target_fusions(out, source, original, prior, request, env, report)
             report['complete'] = True
             return 0
         if args.trace_target_paths:

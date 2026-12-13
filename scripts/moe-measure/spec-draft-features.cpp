@@ -31,7 +31,35 @@ struct feature_chunk {
     bool handled = false;
     bool match_prefix = false;
     bool different_input = false;
+    int compare_layers = 0;
 };
+
+void compare_features(const std::vector<float> & reference, const std::vector<float> & actual,
+                      size_t rows, int layers) {
+    if (rows == 0 || reference.size() % (rows * layers) != 0) {
+        fail("feature width is not divisible by the number of target layers");
+    }
+    const size_t width = reference.size() / rows / layers;
+    for (int layer = 0; layer < layers; ++layer) {
+        double error = 0.0, norm = 0.0, peak = 0.0;
+        size_t changed = 0;
+        for (size_t row = 0; row < rows; ++row) {
+            const size_t start = (row * layers + layer) * width;
+            for (size_t i = start; i < start + width; ++i) {
+                const double a = reference[i], b = actual[i];
+                if (!std::isfinite(a) || !std::isfinite(b)) {
+                    fail("non-finite target feature");
+                }
+                const double diff = a - b;
+                error += diff * diff;
+                norm += a * a;
+                peak = std::max(peak, std::fabs(diff));
+                changed += a != b;
+            }
+        }
+        std::fprintf(stderr, "spec target features: %d %zu %zu %.15g %.15g %.9g\n", layer, rows, changed, error, norm, peak);
+    }
+}
 
 bool transfer_prefix(std::FILE * stream, bool replay) {
     const auto & prefix = spec_verify_prefix();
@@ -91,12 +119,16 @@ void transfer(feature_chunk & chunk) {
         if (std::fread(saved_values.data(), sizeof(saved_values[0]), saved_values.size(), chunk.stream) != saved_values.size()) {
             fail("cannot read features from the baseline snapshot");
         }
-        float delta = 0.0f;
-        for (size_t i = 0; i < values.size(); ++i) {
-            delta = std::max(delta, std::fabs(values[i] - saved_values[i]));
+        if (chunk.compare_layers > 0) {
+            compare_features(saved_values, values, shape[0], chunk.compare_layers);
+        } else {
+            float delta = 0.0f;
+            for (size_t i = 0; i < values.size(); ++i) {
+                delta = std::max(delta, std::fabs(values[i] - saved_values[i]));
+            }
+            ggml_backend_tensor_set(chunk.features, saved_values.data(), 0, saved_values.size() * sizeof(saved_values[0]));
+            std::fprintf(stderr, "spec draft features: replayed %lld rows, max input delta %.9g\n", (long long) shape[0], delta);
         }
-        ggml_backend_tensor_set(chunk.features, saved_values.data(), 0, saved_values.size() * sizeof(saved_values[0]));
-        std::fprintf(stderr, "spec draft features: replayed %lld rows, max input delta %.9g\n", (long long) shape[0], delta);
     } else if (std::fwrite(shape.data(), sizeof(shape[0]), shape.size(), chunk.stream) != shape.size() ||
                std::fwrite(pos.data(), sizeof(pos[0]), pos.size(), chunk.stream) != pos.size() ||
                (chunk.match_prefix && !transfer_prefix(chunk.stream, false)) ||
@@ -420,6 +452,7 @@ extern "C" ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched
     const char * kv_record = std::getenv("LLAMA_SPEC_DRAFT_KV_RECORD");
     const char * kv_replay = std::getenv("LLAMA_SPEC_DRAFT_KV_REPLAY");
     const bool match_prefix = std::getenv("LLAMA_SPEC_DRAFT_MATCH_PREFIX") != nullptr;
+    const char * compare_layers = std::getenv("LLAMA_SPEC_DRAFT_COMPARE_LAYERS");
     static const int limit = trace_round_limit();
     if (const auto * lattice = ggml_graph_get_tensor(graph, "dflash2_lattice")) {
         ++drafts;
@@ -475,6 +508,10 @@ extern "C" ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched
         }
         feature_chunk chunk = { features, ggml_graph_get_tensor(graph, "inp_pos"), snapshot.get(), replay != nullptr };
         chunk.match_prefix = match_prefix;
+        chunk.compare_layers = compare_layers ? std::atoi(compare_layers) : 0;
+        if (compare_layers && (!replay || chunk.compare_layers <= 0)) {
+            fail("invalid target feature comparison");
+        }
         ++chunks;
         if (features->op == GGML_OP_NONE) {
             transfer(chunk);
