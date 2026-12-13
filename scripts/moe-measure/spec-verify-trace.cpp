@@ -17,6 +17,14 @@ using probabilities = std::vector<std::vector<llama_token_data>>;
 
 thread_local std::FILE * verify_trace = nullptr;
 thread_local common_sampler * target_sampler = nullptr;
+thread_local tokens committed;
+thread_local size_t before_verify = 0;
+thread_local bool can_rewind = false;
+
+bool track_prefix() {
+    static const bool enabled = std::getenv("LLAMA_SPEC_DRAFT_MATCH_PREFIX") != nullptr;
+    return enabled;
+}
 
 struct verify_scope {
     std::FILE * trace;
@@ -79,6 +87,10 @@ void write_sample(std::FILE * trace, const char * kind, common_sampler * sampler
 
 } // namespace
 
+const std::vector<llama_token> & spec_verify_prefix() {
+    return committed;
+}
+
 llama_token common_sampler_sample(common_sampler * sampler, llama_context * ctx, int idx, bool grammar_first) {
     static const auto sample = resolve<decltype(&common_sampler_sample)>("_Z21common_sampler_sampleP14common_samplerP13llama_contextib");
     const llama_token id = sample(sampler, ctx, idx, grammar_first);
@@ -99,6 +111,10 @@ void common_sampler_accept(common_sampler * sampler, llama_token id, bool genera
     accept(sampler, id, generated);
     if (generated && target_sampler && target_sampler == sampler && !verify_trace) {
         if (auto * trace = open_trace()) {
+            if (track_prefix()) {
+                committed.push_back(id);
+                can_rewind = false;
+            }
             std::fprintf(trace, "{\"event\":\"token\",\"token\":%d}\n", id);
             std::fclose(trace);
         }
@@ -110,6 +126,10 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     copy(src, dst);
     if (target_sampler && target_sampler == dst && !verify_trace) {
         if (auto * trace = open_trace()) {
+            if (track_prefix() && can_rewind) {
+                committed.resize(before_verify);
+                can_rewind = false;
+            }
             std::fputs("{\"event\":\"rewind\"}\n", trace);
             std::fclose(trace);
         }
@@ -140,6 +160,11 @@ tokens common_sampler_sample_and_accept_n_rejection(common_sampler * sampler, ll
 
     const auto accepted = verify(sampler, ctx, idxs, draft, draft_q, grammar_first);
 
+    if (track_prefix()) {
+        before_verify = committed.size();
+        committed.insert(committed.end(), accepted.begin(), accepted.end());
+        can_rewind = true;
+    }
     std::fputs("{\"event\":\"accepted\",\"tokens\":", trace);
     write_tokens(trace, accepted);
     std::fputs("}\n", trace);

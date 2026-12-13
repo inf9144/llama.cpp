@@ -343,6 +343,77 @@ def replay_draft_cache(out, source, original, ple_source, request, env, report):
                 runner.say(f'{label}: {row["reason"]}')
 
 
+def replay_cache_features(out, source, original, cache_source, prior, request, env, report):
+    if not prior.get('complete') or not prior.get('cache_replays') or prior['builds'] != original['builds']:
+        raise ValueError('Expected a complete --replay-draft-cache run on the original builds')
+    expected = prior['runs']['baseline']
+    baseline = load_trace(cache_source / 'baseline/verify.jsonl', expected['timings']['draft_n'])
+    control = original['pairs']['short'][0]
+    divergence = report['divergence'] = prior['divergence']
+    round_number = divergence['round']
+    comparisons = report['feature_replays'] = {}
+    sources = [Path(__file__).with_name(name) for name in ('spec-verify-trace.cpp', 'spec-draft-features.cpp')]
+    report['cache_replay_comparisons'] = {name: prior['cache_replays'][name]
+                                          for name in ('native', 'candidate_self', 'candidate_reference')}
+    runner.say(f'Compare original features through verify round {round_number}, draft position {divergence["position"] + 1}')
+    with tempfile.TemporaryDirectory(prefix='spec-cache-features-') as scratch:
+        scratch = Path(scratch)
+        name = 'libspec-verify-trace.so'
+        with (out / 'trace-build.log').open('wb') as log:
+            for case in CASES:
+                build_trace(scratch / case / name, sources, log, original['builds'][case])
+        for label, case, mode, tape in (
+                ('baseline', 'baseline', 'RECORD', 'baseline.features'),
+                ('candidate_control', 'candidate', 'RECORD', 'candidate.features'),
+                ('candidate_features', 'candidate', 'REPLAY', 'baseline.features')):
+            folder = out / label
+            folder.mkdir()
+            child_env = dict(env, LLAMA_SPEC_DRAFT_MATCH_PREFIX='1', LLAMA_SPEC_DRAFT_ROUNDS=str(round_number))
+            child_env[f'LLAMA_SPEC_DRAFT_FEATURES_{mode}'] = str(scratch / tape)
+            launch = (source / f'launch-{case}.fish').read_text()
+            result, path = trace_request(folder, launch, scratch / case / name, child_env, original['builds'][case],
+                                         request, label)
+            trace = load_trace(path, result['timings']['draft_n'])
+            count = result['usage']['completion_tokens']
+            if len(trace['tokens']) < count:
+                raise ValueError(f'{label}: trace did not cover all generated tokens')
+            report['runs'][label] = result
+            log = (folder / 'server/instrumented/trace.log').read_text(errors='replace')
+            status = re.search(r'spec draft features: (finished|stopped) (?:after )?(\d+) chunks before '
+                               r'(?:draft round (\d+)|the first draft)', log)
+            if not status:
+                raise ValueError(f'{label}: missing feature capture or replay status in the server log')
+            compared = comparisons[label] = compare_target_path(baseline, trace, expected, result, divergence)
+            finished = status[1] == 'finished'
+            compared['feature_tape'] = dict(finished=finished, chunks=int(status[2]), round=int(status[3] or 1))
+            if mode == 'RECORD':
+                require_same_request(control[case]['cold'], result, label)
+                if not finished:
+                    raise ValueError(f'{label}: feature capture stopped before the selected round')
+            if label == 'baseline':
+                row = compared['first_divergence']
+                if (not compared['baseline_workload_matches'] or not row['comparable'] or row['p_delta'] is None
+                        or max(row['q_delta'], row['p_delta']) > STAGE_PROBABILITY_TOLERANCE
+                        or row['draft_tokens'][0] != row['draft_tokens'][1]
+                        or row['accepted_tokens'][0] != row['accepted_tokens'][1]):
+                    raise ValueError(f'{label}: feature capture changed the reference verify decision')
+                continue
+
+            if mode == 'REPLAY' and not finished:
+                runner.say(f'{label}: feature replay stopped before round {compared["feature_tape"]["round"]} '
+                           f'after {status[2]} matching chunks')
+            row = compared['first_divergence']
+            if row['comparable'] and finished:
+                runner.say(f'{label}: round {round_number} q delta={row["q_delta"]:.6g}, p delta={row["p_delta"]}, '
+                           f'probabilities={row["token_probabilities"]}, accepted={row["accepted_tokens"]}')
+            elif finished:
+                runner.say(f'{label}: round {round_number} cannot be compared: {row["reason"]}')
+            first = compared['first_different_token']
+            timings = result['timings']
+            runner.say(f'{label}: first different output token={first + 1 if first is not None else "none"}, '
+                       f'{compared["verify_rounds"]} verify rounds, {timings["draft_n_accepted"]}/{timings["draft_n"]} drafts accepted')
+
+
 def trace_target_paths(out, source, original, source_trace, replay, request, env, report):
     if not replay.get('complete') or not replay.get('first_divergence_replays') or replay['builds'] != original['builds']:
         raise ValueError('Expected a complete --trace-first-divergence run on the original builds')
@@ -407,6 +478,8 @@ def main():
                             help='Replay baseline features and injected K/V through the first different proposal')
     source_arg.add_argument('--trace-target-paths', type=Path, metavar='DIVERGENCE_RUN',
                             help='Compare the QSA mask and original PLE convolution using the existing candidate')
+    source_arg.add_argument('--replay-cache-features', type=Path, metavar='CACHE_REPLAY_RUN',
+                            help='Rebuild the candidate draft cache with baseline target features through the same verify round')
     parser.add_argument('--request', type=Path, default=Path('moe-first-request.json'))
     parser.add_argument('--freeze-draft-inputs', action='store_true',
                         help='Replay baseline target features in a second candidate run up to its first draft')
@@ -444,6 +517,11 @@ def main():
             replay = json.loads((source_trace / 'report.json').read_text())
             source = Path(replay['source_run'])
             report['divergence_source'] = str(source_trace)
+        elif args.replay_cache_features:
+            cache_source = (ROOT / args.replay_cache_features.expanduser()).resolve()
+            prior = json.loads((cache_source / 'report.json').read_text())
+            source = Path(prior['source_run'])
+            report['feature_replay_source'] = str(cache_source)
         else:
             source = (ROOT / args.source_run.expanduser()).resolve()
         report['source_run'] = str(source)
@@ -460,6 +538,10 @@ def main():
             ple_source = (ROOT / args.replay_draft_cache.expanduser()).resolve()
             report['cache_replay_source'] = str(ple_source)
             replay_draft_cache(out, source, original, ple_source, request, env, report)
+            report['complete'] = True
+            return 0
+        if args.replay_cache_features:
+            replay_cache_features(out, source, original, cache_source, prior, request, env, report)
             report['complete'] = True
             return 0
         if args.trace_target_paths:

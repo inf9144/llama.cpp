@@ -14,6 +14,8 @@
 #include <dlfcn.h>
 #include <unistd.h>
 
+const std::vector<int32_t> & spec_verify_prefix();
+
 namespace {
 
 [[noreturn]] void fail(const char * detail) {
@@ -27,7 +29,34 @@ struct feature_chunk {
     std::FILE * stream;
     bool replay;
     bool handled = false;
+    bool match_prefix = false;
+    bool different_input = false;
 };
+
+bool transfer_prefix(std::FILE * stream, bool replay) {
+    const auto & prefix = spec_verify_prefix();
+    const size_t count = prefix.size();
+    if (!replay) {
+        if (std::fwrite(&count, sizeof(count), 1, stream) != 1 ||
+                (count && std::fwrite(prefix.data(), sizeof(int32_t), count, stream) != count)) {
+            fail("cannot write the prefix to the baseline snapshot");
+        }
+        return true;
+    }
+
+    size_t saved_count;
+    if (std::fread(&saved_count, sizeof(saved_count), 1, stream) != 1) {
+        fail("cannot read the prefix length from the baseline snapshot");
+    }
+    if (saved_count != count) {
+        return false;
+    }
+    std::vector<int32_t> saved(count);
+    if (count && std::fread(saved.data(), sizeof(saved[0]), count, stream) != count) {
+        fail("cannot read the prefix from the baseline snapshot");
+    }
+    return prefix == saved;
+}
 
 void transfer(feature_chunk & chunk) {
     const auto * features = chunk.features;
@@ -46,12 +75,21 @@ void transfer(feature_chunk & chunk) {
         std::array<int64_t, 3> saved_shape;
         std::vector<int32_t> saved_pos(pos.size());
         std::vector<float> saved_values(values.size());
-        if (std::fread(saved_shape.data(), sizeof(saved_shape[0]), saved_shape.size(), chunk.stream) != saved_shape.size() ||
+        const auto shape_read = std::fread(saved_shape.data(), sizeof(saved_shape[0]), saved_shape.size(), chunk.stream);
+        if (shape_read != saved_shape.size() ||
                 saved_shape != shape ||
                 std::fread(saved_pos.data(), sizeof(saved_pos[0]), saved_pos.size(), chunk.stream) != saved_pos.size() ||
                 saved_pos != pos ||
-                std::fread(saved_values.data(), sizeof(saved_values[0]), saved_values.size(), chunk.stream) != saved_values.size()) {
-            fail("baseline snapshot does not match the candidate input positions and shape");
+                (chunk.match_prefix && !transfer_prefix(chunk.stream, true))) {
+            if (!chunk.match_prefix || std::ferror(chunk.stream)) {
+                fail("baseline snapshot does not match the candidate input positions, shape or prefix");
+            }
+            chunk.handled = true;
+            chunk.different_input = true;
+            return;
+        }
+        if (std::fread(saved_values.data(), sizeof(saved_values[0]), saved_values.size(), chunk.stream) != saved_values.size()) {
+            fail("cannot read features from the baseline snapshot");
         }
         float delta = 0.0f;
         for (size_t i = 0; i < values.size(); ++i) {
@@ -61,6 +99,7 @@ void transfer(feature_chunk & chunk) {
         std::fprintf(stderr, "spec draft features: replayed %lld rows, max input delta %.9g\n", (long long) shape[0], delta);
     } else if (std::fwrite(shape.data(), sizeof(shape[0]), shape.size(), chunk.stream) != shape.size() ||
                std::fwrite(pos.data(), sizeof(pos[0]), pos.size(), chunk.stream) != pos.size() ||
+               (chunk.match_prefix && !transfer_prefix(chunk.stream, false)) ||
                std::fwrite(values.data(), sizeof(values[0]), values.size(), chunk.stream) != values.size()) {
         fail("cannot write the baseline snapshot");
     }
@@ -380,17 +419,27 @@ extern "C" ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched
     const char * stages = std::getenv("LLAMA_SPEC_DRAFT_STAGE_TRACE");
     const char * kv_record = std::getenv("LLAMA_SPEC_DRAFT_KV_RECORD");
     const char * kv_replay = std::getenv("LLAMA_SPEC_DRAFT_KV_REPLAY");
+    const bool match_prefix = std::getenv("LLAMA_SPEC_DRAFT_MATCH_PREFIX") != nullptr;
     static const int limit = trace_round_limit();
     if (const auto * lattice = ggml_graph_get_tensor(graph, "dflash2_lattice")) {
         ++drafts;
         if (drafts < limit) {
             return compute(sched, graph);
         }
-        if (chunks == 0 || (replay && (std::fgetc(snapshot.get()) != EOF || std::ferror(snapshot.get())))) {
+        if (chunks == 0) {
+            fail("incomplete feature snapshot at the requested draft");
+        }
+        const bool tape_remaining = replay && std::fgetc(snapshot.get()) != EOF;
+        if (std::ferror(snapshot.get()) || (tape_remaining && !match_prefix)) {
             fail("incomplete feature snapshot at the requested draft");
         }
         if (std::fclose(snapshot.release()) != 0) {
             fail("cannot close the feature snapshot");
+        }
+        if (tape_remaining) {
+            std::fprintf(stderr, "spec draft features: stopped after %d chunks before draft round %d\n", chunks, drafts);
+            done = true;
+            return compute(sched, graph);
         }
         if (injected_kv) {
             if (kv_tensors == 0 || (kv_replay && (std::fgetc(injected_kv.get()) != EOF || std::ferror(injected_kv.get())))) {
@@ -425,14 +474,21 @@ extern "C" ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched
             }
         }
         feature_chunk chunk = { features, ggml_graph_get_tensor(graph, "inp_pos"), snapshot.get(), replay != nullptr };
+        chunk.match_prefix = match_prefix;
         ++chunks;
         if (features->op == GGML_OP_NONE) {
             transfer(chunk);
         }
-        if (!chunk.handled || stages || injected_kv) {
-            return compute_with_probe(compute, sched, graph, &chunk, stages, chunks - 1, ggml_nrows(features),
-                    nullptr, false, injected_kv.get(), kv_replay != nullptr, &kv_tensors);
+        const auto status = (!chunk.handled || stages || injected_kv)
+            ? compute_with_probe(compute, sched, graph, &chunk, stages, chunks - 1, ggml_nrows(features),
+                    nullptr, false, injected_kv.get(), kv_replay != nullptr, &kv_tensors)
+            : compute(sched, graph);
+        if (chunk.different_input) {
+            std::fprintf(stderr, "spec draft features: stopped after %d chunks before draft round %d\n", chunks - 1, drafts + 1);
+            snapshot.reset();
+            done = true;
         }
+        return status;
     }
     return compute(sched, graph);
 }
