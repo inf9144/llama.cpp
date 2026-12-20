@@ -484,19 +484,55 @@ def probe_target_fusions(out, source, original, prior, request, env, report):
     if (not prior.get('complete') or not prior.get('feature_replays', {}).get('candidate_features', {}).get('history_matches')
             or prior['builds'] != original['builds']):
         raise ValueError('Expected a complete --replay-cache-with-fixed-history run on the original builds')
+    cases = [(label, source, original) for label in ('baseline', 'native', 'gdn-conv', 'hc-post', 'hc-norm-placement')]
+    probe_prompt_features(out, cases, prior, request, env, report)
+
+
+def probe_target_rounding(out, source, original, prior, run_paths, request, env, report):
+    if not prior.get('complete') or not prior.get('target_fusions', {}).get('native') or prior['builds'] != original['builds']:
+        raise ValueError('Expected a complete --probe-target-fusions run on the original builds')
+    cases = [('baseline', source, original)]
+    variants = (('upstream-fp32', '9550c2c91f19fe681d0df9ed3301f0b4f22d8f08'),
+                ('baseline-order-fp32', 'bc60d0a5d3e684a964e05885883e8b3e5f81a55d'))
+    sources = report['rounding_sources'] = {}
+    for (label, revision), path in zip(variants, run_paths, strict=True):
+        run = json.loads((path / 'report.json').read_text())
+        if (not run.get('complete') or not run.get('pairs', {}).get('short') or
+                any(run[key] != original[key] for key in ('cache_mib', 'sdk')) or
+                run['request_sha256']['short'] != original['request_sha256']['short'] or
+                run['revisions'] != dict(baseline=original['revisions']['baseline'], candidate=revision)):
+            raise ValueError(f'{path}: expected the short A/B for {revision[:9]} with the original workload')
+        sources[label] = str(path)
+        cases.append((label, path, run))
+    probe_prompt_features(out, cases, prior, request, env, report, rounding=True)
+
+
+def probe_prompt_features(out, cases, prior, request, env, report, *, rounding=False):
     divergence = report['divergence'] = prior['divergence']
-    original_cases = original['pairs']['short'][0]
-    comparisons = report['target_fusions'] = {}
+    comparisons = report['target_rounding' if rounding else 'target_fusions'] = {}
+    builds = report['variant_builds'] = {}
     sources = [Path(__file__).with_name(name) for name in ('spec-verify-trace.cpp', 'spec-draft-features.cpp')]
-    with tempfile.TemporaryDirectory(prefix='spec-target-fusions-') as scratch:
+    with tempfile.TemporaryDirectory(prefix='spec-prompt-features-') as scratch:
         scratch = Path(scratch)
-        library = 'libspec-verify-trace.so'
+        preloads = {}
         with (out / 'trace-build.log').open('wb') as log:
-            build_trace(scratch / 'baseline' / library, sources, log, original['builds']['baseline'])
-            build_trace(scratch / 'candidate' / library, [*sources, sources[0].with_name('spec-target-fusions.cpp')],
-                        log, original['builds']['candidate'])
+            for label, _, run in cases:
+                case = 'baseline' if label == 'baseline' else 'candidate'
+                build = builds[label] = run['builds'][case]
+                if build in preloads:
+                    continue
+                library = scratch / build / 'libspec-verify-trace.so'
+                files = sources
+                if case == 'candidate' and not rounding:
+                    files = [*files, sources[0].with_name('spec-target-fusions.cpp')]
+                build_trace(library, files, log, build)
+                preloads[build] = str(library)
+                if case == 'candidate' and rounding:
+                    ple = scratch / f'{build}-ple' / 'libspec-legacy-ple.so'
+                    build_trace(ple, [sources[0].with_name('spec-target-paths.cpp')], log, build)
+                    preloads[build] += f':{ple}'
         tape = str(scratch / 'baseline.features')
-        for label in ('baseline', 'native', 'gdn-conv', 'hc-post', 'hc-norm-placement'):
+        for label, source, original in cases:
             case = 'baseline' if label == 'baseline' else 'candidate'
             folder = out / label
             folder.mkdir()
@@ -505,10 +541,13 @@ def probe_target_fusions(out, source, original, prior, request, env, report):
                 child_env['LLAMA_SPEC_DRAFT_FEATURES_RECORD'] = tape
             else:
                 child_env.update(LLAMA_SPEC_DRAFT_FEATURES_REPLAY=tape, LLAMA_SPEC_DRAFT_COMPARE_LAYERS=str(len(layers)))
-                if label != 'native':
+                if rounding:
+                    child_env['LLAMA_SPEC_LEGACY_PLE'] = '1'
+                elif label != 'native':
                     child_env['LLAMA_SPEC_TARGET_FUSION'] = label
-            result, path = trace_request(folder, (source / f'launch-{case}.fish').read_text(), scratch / case / library,
-                                         child_env, original['builds'][case], request, label)
+            build = builds[label]
+            result, path = trace_request(folder, (source / f'launch-{case}.fish').read_text(), preloads[build],
+                                         child_env, build, request, label)
             report['runs'][label] = result
             trace = load_trace(path, result['timings']['draft_n'])
             if len(trace['tokens']) < result['usage']['completion_tokens']:
@@ -518,7 +557,7 @@ def probe_target_fusions(out, source, original, prior, request, env, report):
             if not marker:
                 raise ValueError(f'{label}: missing completed prompt feature capture in the server log')
             if label in ('baseline', 'native'):
-                require_same_request(original_cases[case]['cold'], result, label)
+                require_same_request(original['pairs']['short'][0][case]['cold'], result, label)
             if case == 'baseline':
                 expected, baseline, chunks = result, trace, int(marker[1])
                 match = re.search(r'DFlash extract_layers = (\[[\d, ]+\])', log)
@@ -531,14 +570,31 @@ def probe_target_fusions(out, source, original, prior, request, env, report):
                 raise ValueError(f'{label}: prompt chunk count differs from the baseline')
             entry = comparisons[label] = compare_target_path(baseline, trace, expected, result, divergence)
             entry['prompt_features'] = measure_feature_error(log, layers, chunks)
-            entry['bypassed'] = log.count(f'spec target fusions: bypassed {label}\n')
+            if rounding:
+                paths = re.findall(r'spec target paths: qsa_rows=\d+ ple_direct=(\d+) ple_original=(\d+)', log)
+                entry['original_ple_nodes'] = sum(int(row[1]) for row in paths)
+                if not entry['original_ple_nodes'] or any(int(row[0]) for row in paths):
+                    raise ValueError(f'{label}: the original PLE graph was not used exclusively')
+                details = f'original PLE nodes={entry["original_ple_nodes"]}'
+                if label == 'upstream-fp32':
+                    native = prior['runs']['native']
+                    entry['matches_direct_ple_completion'] = result['content_sha256'] == native['content_sha256']
+                    entry['matches_direct_ple_features'] = (
+                        {str(k): v for k, v in entry['prompt_features'].items()} ==
+                        prior['target_fusions']['native']['prompt_features'])
+                    runner.say(f'{label}: original PLE vs corrected direct PLE: '
+                               f'completion matches={entry["matches_direct_ple_completion"]}, '
+                               f'feature metrics match={entry["matches_direct_ple_features"]}')
+            else:
+                entry['bypassed'] = log.count(f'spec target fusions: bypassed {label}\n')
+                details = f'bypassed {entry["bypassed"]}'
             errors = ', '.join(f'{layer}={value["relative_l2"]:.3%}' for layer, value in entry['prompt_features'].items()
                                if value["relative_l2"] is not None)
             row = entry['first_divergence']
             q = f'{row["q_delta"]:.6g}' if row['comparable'] else row['reason']
             first = entry['first_different_token']
             t = result['timings']
-            runner.say(f'{label}: bypassed {entry["bypassed"]}; prompt feature error {errors}; '
+            runner.say(f'{label}: {details}; prompt feature error {errors}; '
                        f'round {divergence["round"]} q delta={q}; first different output token={first + 1 if first is not None else "none"}; '
                        f'{t["draft_n_accepted"]}/{t["draft_n"]} drafts accepted')
 
@@ -613,6 +669,9 @@ def main():
                             help='Repeat the feature replay with the earlier candidate proposals and probabilities held fixed')
     source_arg.add_argument('--probe-target-fusions', type=Path, metavar='FIXED_HISTORY_RUN',
                             help='Compare prompt features while bypassing individual target fusion and placement changes')
+    source_arg.add_argument('--probe-target-rounding', type=Path, nargs=3,
+                            metavar=('FUSION_RUN', 'UPSTREAM_FP32_AB', 'BASELINE_ORDER_AB'),
+                            help='Compare the existing gfx11 FP32 reduction builds with the same original PLE graph')
     parser.add_argument('--request', type=Path, default=Path('moe-first-request.json'))
     parser.add_argument('--freeze-draft-inputs', action='store_true',
                         help='Replay baseline target features in a second candidate run up to its first draft')
@@ -651,8 +710,9 @@ def main():
             replay = json.loads((source_trace / 'report.json').read_text())
             source = Path(replay['source_run'])
             report['divergence_source'] = str(source_trace)
-        elif args.probe_target_fusions:
-            target_source = (ROOT / args.probe_target_fusions.expanduser()).resolve()
+        elif args.probe_target_fusions or args.probe_target_rounding:
+            target_run = args.probe_target_fusions or args.probe_target_rounding[0]
+            target_source = (ROOT / target_run.expanduser()).resolve()
             prior = json.loads((target_source / 'report.json').read_text())
             source = Path(prior['source_run'])
             report['target_probe_source'] = str(target_source)
@@ -696,6 +756,11 @@ def main():
             return 0
         if args.probe_target_fusions:
             probe_target_fusions(out, source, original, prior, request, env, report)
+            report['complete'] = True
+            return 0
+        if args.probe_target_rounding:
+            run_paths = [(ROOT / path.expanduser()).resolve() for path in args.probe_target_rounding[1:]]
+            probe_target_rounding(out, source, original, prior, run_paths, request, env, report)
             report['complete'] = True
             return 0
         if args.trace_target_paths:
