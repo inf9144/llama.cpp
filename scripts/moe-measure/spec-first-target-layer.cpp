@@ -1,0 +1,164 @@
+#include "ggml-backend.h"
+#include "ggml.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <memory>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+[[noreturn]] void fail(const char * detail) {
+    std::fprintf(stderr, "spec first layer: %s\n", detail);
+    std::abort();
+}
+
+struct point {
+    const char * name;
+    ggml_tensor * operand;
+    ggml_tensor * storage;
+    bool input;
+    bool seen = false;
+};
+
+struct probe {
+    const char * tape;
+    bool record;
+    bool replay;
+    std::vector<point> points;
+};
+
+void add_point(probe & scan, const char * name, ggml_tensor * tensor, bool input) {
+    auto * storage = tensor;
+    if (storage && !ggml_is_contiguous(storage)) {
+        storage = storage->view_src;
+    }
+    if (!storage || storage->type != GGML_TYPE_F32 || !ggml_is_contiguous(storage) ||
+            storage->op == GGML_OP_NONE || ggml_nelements(storage) == 0) {
+        fail(name);
+    }
+    scan.points.push_back({name, tensor, storage, input});
+}
+
+void observe(probe & scan, point & step) {
+    auto * t = step.storage;
+    const size_t count = ggml_nelements(t);
+    std::vector<float> data(count);
+    ggml_backend_tensor_get(t, data.data(), 0, ggml_nbytes(t));
+    const std::string path = std::string(scan.tape) + "/" + step.name;
+    std::unique_ptr<std::FILE, int(*)(std::FILE *)> file(std::fopen(path.c_str(), scan.record ? "wb" : "rb"), &std::fclose);
+    if (!file) {
+        fail(step.name);
+    }
+    const auto * a = step.operand;
+    const std::array<uint64_t, 13> shape = {
+        uint64_t(t->ne[0]), uint64_t(t->ne[1]), uint64_t(t->ne[2]), uint64_t(t->ne[3]),
+        uint64_t(a->ne[0]), uint64_t(a->ne[1]), uint64_t(a->ne[2]), uint64_t(a->ne[3]),
+        a->ne[0] > 1 ? a->nb[0] : 0, a->ne[1] > 1 ? a->nb[1] : 0,
+        a->ne[2] > 1 ? a->nb[2] : 0, a->ne[3] > 1 ? a->nb[3] : 0,
+        a == t ? 0 : a->view_offs,
+    };
+    if (scan.record) {
+        if (std::fwrite(shape.data(), sizeof(shape[0]), shape.size(), file.get()) != shape.size() ||
+                std::fwrite(data.data(), sizeof(float), count, file.get()) != count) {
+            fail(step.name);
+        }
+        return;
+    }
+    std::array<uint64_t, 13> recorded_shape;
+    std::vector<float> reference(count);
+    if (std::fread(recorded_shape.data(), sizeof(recorded_shape[0]), recorded_shape.size(), file.get()) != recorded_shape.size() ||
+            recorded_shape != shape || std::fread(reference.data(), sizeof(float), count, file.get()) != count ||
+            std::fgetc(file.get()) != EOF || std::ferror(file.get())) {
+        fail(step.name);
+    }
+    double difference = 0.0, norm = 0.0, peak = 0.0;
+    size_t changed = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const double x = reference[i], y = data[i];
+        if (!std::isfinite(x) || !std::isfinite(y)) {
+            fail(step.name);
+        }
+        const double delta = x - y;
+        difference += delta * delta;
+        norm += x * x;
+        peak = std::max(peak, std::fabs(delta));
+        changed += x != y;
+    }
+    const bool restored = scan.replay && step.input;
+    if (restored) {
+        ggml_backend_tensor_set(t, reference.data(), 0, ggml_nbytes(t));
+    }
+    std::fprintf(stderr, "spec first layer tensor: %s %zu %zu %.15g %.15g %.9g %d\n",
+                 step.name, count, changed, difference, norm, peak, int(restored));
+}
+
+bool capture(ggml_tensor * t, bool ask, void * context) {
+    auto & scan = *static_cast<probe *>(context);
+    bool selected = false;
+    for (auto & step : scan.points) {
+        if (step.storage == t && !step.seen) {
+            selected = true;
+            if (!ask) {
+                observe(scan, step);
+                step.seen = true;
+            }
+        }
+    }
+    return selected;
+}
+
+} // namespace
+
+extern "C" ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, ggml_cgraph * graph) {
+    static const auto compute = reinterpret_cast<decltype(&ggml_backend_sched_graph_compute_async)>(
+            dlsym(RTLD_NEXT, "ggml_backend_sched_graph_compute_async"));
+    if (!compute) {
+        fail("cannot resolve the scheduler");
+    }
+    const auto * ready = std::getenv("LLAMA_SPEC_VERIFY_TRACE");
+    const auto * tape = std::getenv("LLAMA_SPEC_FIRST_LAYER_TAPE");
+    static bool done = false;
+    if (done || !tape || !ready || access(ready, F_OK) != 0) {
+        return compute(sched, graph);
+    }
+    auto * output = ggml_graph_get_tensor(graph, "linear_attn_out-0");
+    auto * attention = ggml_graph_get_tensor(graph, "attn_output-0");
+    if (!output || !attention || output->ne[1] < 2) {
+        return compute(sched, graph);
+    }
+    auto * gdn = attention->view_src;
+    auto * project = output->op == GGML_OP_MUL ? output->src[0] : output;
+    if (!gdn || gdn->op != GGML_OP_GATED_DELTA_NET || gdn->src[6] || project->op != GGML_OP_MUL_MAT) {
+        fail("expected a direct recurrent prefill and its output projection");
+    }
+    const auto * mode = std::getenv("LLAMA_SPEC_FIRST_LAYER_MODE");
+    probe scan = {tape, mode && std::strcmp(mode, "record") == 0, mode && std::strcmp(mode, "replay") == 0, {}};
+    const char * inputs[] = {"q", "k", "v", "gate", "beta", "state"};
+    for (size_t i = 0; i < std::size(inputs); ++i) {
+        add_point(scan, inputs[i], gdn->src[i], true);
+    }
+    add_point(scan, "gdn-output", attention, false);
+    add_point(scan, "projection-input", project->src[1], true);
+    add_point(scan, "projection-output", output, false);
+    std::fprintf(stderr, "spec first layer: prompt batch=%lld weight=%s type=%s\n",
+                 (long long) output->ne[1], project->src[0]->name, ggml_type_name(project->src[0]->type));
+    ggml_backend_sched_set_eval_callback(sched, capture, &scan);
+    const auto status = compute(sched, graph);
+    ggml_backend_sched_set_eval_callback(sched, nullptr, nullptr);
+    if (status == GGML_STATUS_SUCCESS) {
+        if (std::any_of(scan.points.begin(), scan.points.end(), [](const point & p) { return !p.seen; })) {
+            fail("the scheduler did not expose all first-layer operands");
+        }
+        std::fputs("spec first layer: completed first prompt batch\n", stderr);
+    }
+    done = true;
+    return status;
+}

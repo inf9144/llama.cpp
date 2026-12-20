@@ -653,6 +653,64 @@ def trace_target_paths(out, source, original, source_trace, replay, request, env
                        f'baseline workload matches={comparison["baseline_workload_matches"]}')
 
 
+def probe_first_target_layer(out, source, original, prior, request, env, report):
+    if not prior.get('complete') or not prior.get('target_rounding') or prior['builds'] != original['builds']:
+        raise ValueError('Expected a complete --probe-target-rounding run on the original builds')
+    expected = original['pairs']['short'][0]
+    sources = [Path(__file__).with_name(name) for name in ('spec-verify-trace.cpp', 'spec-first-target-layer.cpp')]
+    controls = report['first_layer_controls'] = {}
+    stages = report['first_layer'] = {}
+    inputs = {'q', 'k', 'v', 'gate', 'beta', 'state', 'projection-input'}
+    outputs = {'gdn-output', 'projection-output'}
+    with tempfile.TemporaryDirectory(prefix='spec-first-layer-') as scratch:
+        scratch = Path(scratch)
+        name = 'libspec-first-layer.so'
+        with (out / 'trace-build.log').open('wb') as log:
+            for case in CASES:
+                build_trace(scratch / case / name, sources, log, original['builds'][case])
+        tape = scratch / 'tensors'
+        tape.mkdir()
+        for label, case, mode in (('baseline', 'baseline', 'record'),
+                                  ('candidate-control', 'candidate', 'compare'),
+                                  ('candidate-replay', 'candidate', 'replay')):
+            folder = out / label
+            folder.mkdir()
+            child_env = dict(env, LLAMA_SPEC_FIRST_LAYER_MODE=mode, LLAMA_SPEC_FIRST_LAYER_TAPE=str(tape))
+            launch = (source / f'launch-{case}.fish').read_text()
+            result, _ = trace_request(folder, launch, scratch / case / name, child_env, original['builds'][case], request, label)
+            report['runs'][label] = result
+            log = (folder / 'server/instrumented/trace.log').read_text(errors='replace')
+            layout = re.search(r'^spec first layer: prompt batch=(\d+) weight=(\S+) type=(\S+)$', log, re.M)
+            if not layout or 'spec first layer: completed first prompt batch\n' not in log:
+                raise ValueError(f'{label}: first recurrent prefill layer was not captured')
+            if mode != 'replay':
+                try:
+                    require_same_request(expected[case]['cold'], result, label)
+                except ValueError as exc:
+                    controls[label] = False
+                    runner.say(f'{exc}; interpret tensor comparisons within the instrumented graph')
+                else:
+                    controls[label] = True
+            if mode == 'record':
+                baseline_layout = layout.groups()
+                continue
+            if layout.groups() != baseline_layout:
+                raise ValueError(f'{label}: the prompt batch or the output projection differs from the baseline')
+            observed = stages[label] = {}
+            for tag, count, changed, error, norm, peak, replayed in re.findall(
+                    r'^spec first layer tensor: (\S+) (\d+) (\d+) (\S+) (\S+) (\S+) ([01])$', log, re.M):
+                norm, error = float(norm), float(error)
+                observed[tag] = dict(elements=int(count), changed=int(changed), max_abs=float(peak),
+                                     relative_l2=math.sqrt(error / norm) if norm else None, restored=replayed == '1')
+            restored = {tag for tag, item in observed.items() if item['restored']}
+            if observed.keys() != inputs | outputs or restored != (inputs if mode == 'replay' else set()):
+                raise ValueError(f'{label}: the observed first-layer stages or restored operands were incomplete')
+            for tag in ('gdn-output', 'projection-output'):
+                data = observed[tag]
+                runner.say(f'{label}/{tag}: {data["changed"]}/{data["elements"]} values differ, '
+                           f'max abs {data["max_abs"]:.8g}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source_arg = parser.add_mutually_exclusive_group(required=True)
@@ -672,6 +730,8 @@ def main():
     source_arg.add_argument('--probe-target-rounding', type=Path, nargs=3,
                             metavar=('FUSION_RUN', 'UPSTREAM_FP32_AB', 'BASELINE_ORDER_AB'),
                             help='Compare the existing gfx11 FP32 reduction builds with the same original PLE graph')
+    source_arg.add_argument('--probe-first-target-layer', type=Path, metavar='ROUNDING_RUN',
+                            help='Compare GDN and its output projection with identical inputs in the first prompt batch')
     parser.add_argument('--request', type=Path, default=Path('moe-first-request.json'))
     parser.add_argument('--freeze-draft-inputs', action='store_true',
                         help='Replay baseline target features in a second candidate run up to its first draft')
@@ -710,8 +770,8 @@ def main():
             replay = json.loads((source_trace / 'report.json').read_text())
             source = Path(replay['source_run'])
             report['divergence_source'] = str(source_trace)
-        elif args.probe_target_fusions or args.probe_target_rounding:
-            target_run = args.probe_target_fusions or args.probe_target_rounding[0]
+        elif args.probe_target_fusions or args.probe_target_rounding or args.probe_first_target_layer:
+            target_run = args.probe_target_fusions or args.probe_first_target_layer or args.probe_target_rounding[0]
             target_source = (ROOT / target_run.expanduser()).resolve()
             prior = json.loads((target_source / 'report.json').read_text())
             source = Path(prior['source_run'])
@@ -761,6 +821,10 @@ def main():
         if args.probe_target_rounding:
             run_paths = [(ROOT / path.expanduser()).resolve() for path in args.probe_target_rounding[1:]]
             probe_target_rounding(out, source, original, prior, run_paths, request, env, report)
+            report['complete'] = True
+            return 0
+        if args.probe_first_target_layer:
+            probe_first_target_layer(out, source, original, prior, request, env, report)
             report['complete'] = True
             return 0
         if args.trace_target_paths:
