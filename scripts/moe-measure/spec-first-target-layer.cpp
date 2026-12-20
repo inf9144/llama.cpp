@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <unistd.h>
 #include <vector>
 
@@ -34,6 +35,34 @@ struct probe {
     bool replay;
     std::vector<point> points;
 };
+
+struct split_trace {
+    std::FILE * file;
+    int count = 0;
+};
+
+thread_local split_trace * active_splits = nullptr;
+
+void record_split(ggml_backend_t backend, ggml_cgraph * graph) {
+    auto ** nodes = ggml_graph_nodes(graph);
+    const int count = ggml_graph_n_nodes(graph);
+    const int split = active_splits->count++;
+    auto * file = active_splits->file;
+    std::fprintf(file, "split\t%d\t%s\t%d\n", split, ggml_backend_name(backend), count);
+    const std::unordered_set<const ggml_tensor *> local(nodes, nodes + count);
+    std::unordered_set<const ggml_tensor *> seen;
+    for (int i = 0; i < count; ++i) {
+        const auto * node = nodes[i];
+        std::fprintf(file, "node\t%d\t%s\t%s\n", split, ggml_op_name(node->op), node->name);
+        for (const auto * src : node->src) {
+            if (src && !local.count(src) && seen.insert(src).second) {
+                auto * buffer = src->view_src ? src->view_src->buffer : src->buffer;
+                std::fprintf(file, "input\t%d\t%s\t%zu\t%s\n", split,
+                        buffer ? ggml_backend_buffer_name(buffer) : "-", ggml_nbytes(src), src->name);
+            }
+        }
+    }
+}
 
 void add_point(probe & scan, const char * name, ggml_tensor * tensor, bool input) {
     auto * storage = tensor;
@@ -117,6 +146,18 @@ bool capture(ggml_tensor * t, bool ask, void * context) {
 
 } // namespace
 
+extern "C" ggml_status ggml_backend_graph_compute_async(ggml_backend_t backend, ggml_cgraph * graph) {
+    static const auto compute = reinterpret_cast<decltype(&ggml_backend_graph_compute_async)>(
+            dlsym(RTLD_NEXT, "ggml_backend_graph_compute_async"));
+    if (!compute) {
+        fail("cannot resolve the backend compute entry point");
+    }
+    if (active_splits) {
+        record_split(backend, graph);
+    }
+    return compute(backend, graph);
+}
+
 extern "C" ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, ggml_cgraph * graph) {
     static const auto compute = reinterpret_cast<decltype(&ggml_backend_sched_graph_compute_async)>(
             dlsym(RTLD_NEXT, "ggml_backend_sched_graph_compute_async"));
@@ -125,14 +166,34 @@ extern "C" ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched
     }
     const auto * ready = std::getenv("LLAMA_SPEC_VERIFY_TRACE");
     const auto * tape = std::getenv("LLAMA_SPEC_FIRST_LAYER_TAPE");
-    static bool done = false;
-    if (done || !tape || !ready || access(ready, F_OK) != 0) {
+    const auto * placement = std::getenv("LLAMA_SPEC_PREFILL_PLACEMENT");
+    static int64_t first_batch = 0;
+    static bool placement_done = false;
+    if (!tape || !ready || (first_batch && (!placement || placement_done)) || access(ready, F_OK) != 0) {
         return compute(sched, graph);
     }
     auto * output = ggml_graph_get_tensor(graph, "linear_attn_out-0");
     auto * attention = ggml_graph_get_tensor(graph, "attn_output-0");
     if (!output || !attention || output->ne[1] < 2) {
         return compute(sched, graph);
+    }
+    if (first_batch) {
+        // The numerical probe cuts the first graph at the selected outputs. Record an uncut batch.
+        if (output->ne[1] != first_batch) {
+            return compute(sched, graph);
+        }
+        std::unique_ptr<std::FILE, int(*)(std::FILE *)> file(std::fopen(placement, "w"), &std::fclose);
+        if (!file) {
+            fail("cannot open the prefill placement trace");
+        }
+        placement_done = true;
+        split_trace trace = {file.get()};
+        std::fprintf(file.get(), "batch\t%lld\n", (long long) first_batch);
+        active_splits = &trace;
+        const auto status = compute(sched, graph);
+        active_splits = nullptr;
+        std::fprintf(file.get(), "scheduled\t%d\n", ggml_backend_sched_get_n_splits(sched));
+        return status;
     }
     auto * gdn = attention->view_src;
     auto * project = output->op == GGML_OP_MUL ? output->src[0] : output;
@@ -159,6 +220,6 @@ extern "C" ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched
         }
         std::fputs("spec first layer: completed first prompt batch\n", stderr);
     }
-    done = true;
+    first_batch = output->ne[1];
     return status;
 }

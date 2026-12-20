@@ -2,6 +2,7 @@
 """Trace DFlash2 proposals and target sampling in a completed short A/B workload."""
 
 import argparse
+from collections import Counter
 import datetime
 import hashlib
 import json
@@ -653,8 +654,19 @@ def trace_target_paths(out, source, original, source_trace, replay, request, env
                        f'baseline workload matches={comparison["baseline_workload_matches"]}')
 
 
+def read_prefill_splits(path):
+    log = path.read_text()
+    batch = re.search(r'^batch\t([1-9]\d*)$', log, re.M)
+    scheduled = re.search(r'^scheduled\t([1-9]\d*)$', log, re.M)
+    rows = re.findall(r'^split\t(\d+)\t([^\t\n]+)\t(\d+)$', log, re.M)
+    if not batch or not scheduled or [int(i) for i, _, _ in rows] != list(range(int(scheduled[1]))):
+        raise ValueError(f'Backend submissions do not match the scheduler splits in {path}')
+    return dict(batch=int(batch[1]), total=len(rows), backends=dict(Counter(name for _, name, _ in rows)))
+
+
 def probe_first_target_layer(out, source, original, prior, request, env, report):
-    if not prior.get('complete') or not prior.get('target_rounding') or prior['builds'] != original['builds']:
+    if prior is not None and (not prior.get('complete') or not prior.get('target_rounding') or
+                              prior['builds'] != original['builds']):
         raise ValueError('Expected a complete --probe-target-rounding run on the original builds')
     expected = original['pairs']['short'][0]
     sources = [Path(__file__).with_name(name) for name in ('spec-verify-trace.cpp', 'spec-first-target-layer.cpp')]
@@ -662,6 +674,12 @@ def probe_first_target_layer(out, source, original, prior, request, env, report)
     stages = report['first_layer'] = {}
     inputs = {'q', 'k', 'v', 'gate', 'beta', 'state', 'projection-input'}
     outputs = {'gdn-output', 'projection-output'}
+    captures = [('baseline', 'baseline', 'record'), ('candidate-control', 'candidate', 'compare')]
+    verify = {}
+    if prior is not None:
+        captures.append(('candidate-replay', 'candidate', 'replay'))
+    else:
+        plans = report['prefill_splits'] = {}
     with tempfile.TemporaryDirectory(prefix='spec-first-layer-') as scratch:
         scratch = Path(scratch)
         name = 'libspec-first-layer.so'
@@ -670,14 +688,15 @@ def probe_first_target_layer(out, source, original, prior, request, env, report)
                 build_trace(scratch / case / name, sources, log, original['builds'][case])
         tape = scratch / 'tensors'
         tape.mkdir()
-        for label, case, mode in (('baseline', 'baseline', 'record'),
-                                  ('candidate-control', 'candidate', 'compare'),
-                                  ('candidate-replay', 'candidate', 'replay')):
+        for label, case, mode in captures:
             folder = out / label
             folder.mkdir()
             child_env = dict(env, LLAMA_SPEC_FIRST_LAYER_MODE=mode, LLAMA_SPEC_FIRST_LAYER_TAPE=str(tape))
+            if prior is None:
+                placement = folder / 'prefill-splits.tsv'
+                child_env['LLAMA_SPEC_PREFILL_PLACEMENT'] = str(placement)
             launch = (source / f'launch-{case}.fish').read_text()
-            result, _ = trace_request(folder, launch, scratch / case / name, child_env, original['builds'][case], request, label)
+            result, path = trace_request(folder, launch, scratch / case / name, child_env, original['builds'][case], request, label)
             report['runs'][label] = result
             log = (folder / 'server/instrumented/trace.log').read_text(errors='replace')
             layout = re.search(r'^spec first layer: prompt batch=(\d+) weight=(\S+) type=(\S+)$', log, re.M)
@@ -691,6 +710,11 @@ def probe_first_target_layer(out, source, original, prior, request, env, report)
                     runner.say(f'{exc}; interpret tensor comparisons within the instrumented graph')
                 else:
                     controls[label] = True
+            if prior is None:
+                plan = plans[label] = read_prefill_splits(placement)
+                verify[label] = load_trace(path, result['timings']['draft_n'])
+                runner.say(f'{label}: {plan["total"]} splits for {plan["batch"]} tokens {plan["backends"]}; '
+                           f'{len(verify[label]["rounds"])} verify rounds')
             if mode == 'record':
                 baseline_layout = layout.groups()
                 continue
@@ -705,10 +729,17 @@ def probe_first_target_layer(out, source, original, prior, request, env, report)
             restored = {tag for tag, item in observed.items() if item['restored']}
             if observed.keys() != inputs | outputs or restored != (inputs if mode == 'replay' else set()):
                 raise ValueError(f'{label}: the observed first-layer stages or restored operands were incomplete')
-            for tag in ('gdn-output', 'projection-output'):
+            tags = ('q', 'k', 'gdn-output', 'projection-input', 'projection-output') if prior is None else (
+                'gdn-output', 'projection-output')
+            for tag in tags:
                 data = observed[tag]
                 runner.say(f'{label}/{tag}: {data["changed"]}/{data["elements"]} values differ, '
                            f'max abs {data["max_abs"]:.8g}')
+    if prior is None:
+        count = expected['baseline']['cold']['usage']['completion_tokens']
+        report['comparison'] = compare(verify['baseline'], verify['candidate-control'], count)
+        first = report['comparison']['first_different_token']
+        runner.say(f'First different output token: {first + 1 if first is not None else "none"}')
 
 
 def main():
@@ -730,8 +761,8 @@ def main():
     source_arg.add_argument('--probe-target-rounding', type=Path, nargs=3,
                             metavar=('FUSION_RUN', 'UPSTREAM_FP32_AB', 'BASELINE_ORDER_AB'),
                             help='Compare the existing gfx11 FP32 reduction builds with the same original PLE graph')
-    source_arg.add_argument('--probe-first-target-layer', type=Path, metavar='ROUNDING_RUN',
-                            help='Compare GDN and its output projection with identical inputs in the first prompt batch')
+    source_arg.add_argument('--probe-first-target-layer', type=Path, metavar='SHORT_AB_OR_ROUNDING_RUN',
+                            help='Compare GDN and prefill splits from a short A/B, or replay a rounding diagnostic')
     parser.add_argument('--request', type=Path, default=Path('moe-first-request.json'))
     parser.add_argument('--freeze-draft-inputs', action='store_true',
                         help='Replay baseline target features in a second candidate run up to its first draft')
@@ -774,7 +805,10 @@ def main():
             target_run = args.probe_target_fusions or args.probe_first_target_layer or args.probe_target_rounding[0]
             target_source = (ROOT / target_run.expanduser()).resolve()
             prior = json.loads((target_source / 'report.json').read_text())
-            source = Path(prior['source_run'])
+            if args.probe_first_target_layer and prior.get('pairs', {}).get('short'):
+                source, prior = target_source, None
+            else:
+                source = Path(prior['source_run'])
             report['target_probe_source'] = str(target_source)
         elif args.replay_cache_features or args.replay_cache_with_fixed_history:
             if args.replay_cache_with_fixed_history:
