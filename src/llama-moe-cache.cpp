@@ -2173,11 +2173,6 @@ struct llama_moe_cache::impl {
         return it != bindings.end() ? it->second.cached : nullptr;
     }
 
-    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const {
-        const auto it = bindings.find(w);
-        return it != bindings.end() ? it->second.scales[kind] : nullptr;
-    }
-
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
         const auto it = bindings.find(w);
         if (it == bindings.end()) {
@@ -2585,11 +2580,11 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         if (experts == nullptr) {
             return {};
         }
-        // the device of the cache must compute the matmul, else the scheduler copies the cache to another backend
-        ggml_tensor * w_s = g.get_weight_scale(w) ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : nullptr;
-        ggml_tensor * x_s = g.get_input_scale(w)  ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : nullptr;
-        ggml_tensor * b   = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, experts->ne[0], w == layer.down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
-        if (!ggml_backend_supports_op(backend, ggml_mul_mat_id_ext(ctx0, experts, b, selected_experts, w_s, x_s))) {
+        // Probe the same matmul used for execution. Redirected prefill uses the staging
+        // buffer on the execution device, while the resident bank stays on the layer's device.
+        ggml_tensor * input = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, experts->ne[0],
+                w == layer.down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
+        if (!pimpl->mul_mat(ctx0, w, input, selected_experts, selected_experts)) {
             return {};
         }
     }
@@ -2720,10 +2715,6 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
     }
 
     return experts;
-}
-
-ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const {
-    return pimpl->get_scales(w, kind);
 }
 
 bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {

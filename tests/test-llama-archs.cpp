@@ -3436,8 +3436,9 @@ static int test_moe_cache_prefill(size_t seed, float stdev, const char * target_
             step(width);
             step(4);
         }
-        const bool any_budget = std::any_of(budgets.begin(), budgets.end(), [](size_t b) { return b != 0; });
-        GGML_ASSERT(!any_budget || config != 0 || cap.cached > 0);
+        if (!cpu_fixture && config != 2) {
+            GGML_ASSERT(cap.cached > 0 && cap.fallback == 0);
+        }
         GGML_ASSERT(cap.device_requests <= cap.device_lookups);
         GGML_ASSERT(cap.last_layer_device_lookups == 0 || cap.cropped_lookups > 0);
         printf("MoE prefill %s model: devices=%zu, budgets=%d, cached=%d, redirected=%d, fallback=%d, device lookups=%d, split requests=%d, cropped=%d, worst logit NMSE=%g, checkpoint and warm-cache reset passed\n",
