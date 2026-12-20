@@ -1,5 +1,6 @@
 #include "norm.cuh"
 #include "convert.cuh"
+#include "gdn-reduce.cuh"
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
@@ -201,7 +202,11 @@ static __global__ void rms_norm_f32(const T *     x,
                         tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
                     }
                 }
-                tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+                if constexpr (do_scale && std::is_same_v<T, float> && block_size == WARP_SIZE) {
+                    tmp = gdn_warp_sum(tmp);
+                } else {
+                    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+                }
                 const float scale = rsqrtf(tmp / ncols + eps);
 
 #pragma unroll
@@ -522,7 +527,7 @@ static __global__ void __launch_bounds__(256) rms_norm_rows_f32(
                 xs[k] = x4[col];
                 sum += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
             }
-            part[k] = warp_reduce_sum(sum);
+            part[k] = (do_scale || do_gate) ? gdn_warp_sum(sum) : warp_reduce_sum(sum);
         }
     }
     float sum = part[0];

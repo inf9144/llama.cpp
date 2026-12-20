@@ -1,4 +1,5 @@
 #include "gated_delta_net.cuh"
+#include "gdn-reduce.cuh"
 #include "gated-delta-net-mma.cuh"
 #include "gated_delta_net_chunked.cuh"
 #include "ggml-cuda/common.cuh"
@@ -36,7 +37,7 @@ static __device__ __forceinline__ float gdn_rms_norm_scale(const float * row, co
     const float4 x = ((const float4 *) row)[lane % 32];
     float tmp = 0.0f;
     tmp += x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w;
-    tmp = warp_reduce_sum<32>(tmp);
+    tmp = gdn_warp_sum<32>(tmp);
     return rsqrtf(tmp / 128 + eps);
 }
 
@@ -139,7 +140,7 @@ gated_delta_net_cuda(const float * q,
             for (int r = 0; r < rows_per_lane; r++) {
                 kv_shard += (KDA ? g_reg[r] : 1.0f) * s_shard[r] * k_reg[r];
             }
-            const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
+            const float kv_col    = gdn_warp_sum<lanes_per_col>(kv_shard);
             const float delta_col = (v_col - (KDA ? 1.0f : g_reg[0]) * kv_col) * beta_val;
 
 #pragma unroll
@@ -230,7 +231,7 @@ gated_delta_net_cuda(const float * q,
             for (int r = 0; r < rows_per_lane; r++) {
                 kv_shard += s_shard[r] * k_reg[r];
             }
-            float kv_col = warp_reduce_sum<lanes_per_col>(kv_shard);
+            float kv_col = gdn_warp_sum<lanes_per_col>(kv_shard);
 
             // delta[col] = (v[col] - g * kv[col]) * beta
             float delta_col = (v_t[col] - g_val * kv_col) * beta_val;
@@ -244,7 +245,7 @@ gated_delta_net_cuda(const float * q,
                 attn_partial += s_shard[r] * q_reg[r];
             }
 
-            float attn_col = warp_reduce_sum<lanes_per_col, true>(attn_partial);
+            float attn_col = gdn_warp_sum<lanes_per_col, true>(attn_partial);
 
             if (lane_in_col == 0) {
                 attn_data[col] = attn_col * scale;
@@ -264,7 +265,7 @@ gated_delta_net_cuda(const float * q,
                 kv_shard += g_reg[r] * s_shard[r] * k_reg[r];
             }
 
-            float kv_col = warp_reduce_sum<lanes_per_col>(kv_shard);
+            float kv_col = gdn_warp_sum<lanes_per_col>(kv_shard);
 
             // delta[col] = (v[col] - kv[col]) * beta
             float delta_col = (v_t[col] - kv_col) * beta_val;
@@ -278,7 +279,7 @@ gated_delta_net_cuda(const float * q,
                 attn_partial += s_shard[r] * q_reg[r];
             }
 
-            float attn_col = warp_reduce_sum<lanes_per_col, true>(attn_partial);
+            float attn_col = gdn_warp_sum<lanes_per_col, true>(attn_partial);
 
             if (lane_in_col == 0) {
                 attn_data[col] = attn_col * scale;
