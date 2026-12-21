@@ -125,6 +125,26 @@ static __device__ __forceinline__ void rms_norm_store4(T * dst, const int i, con
     }
 }
 
+template <int block_size>
+static __device__ __forceinline__ float rms_norm_block_sum(float sum, float * shared_sums, [[maybe_unused]] bool preserve_order) {
+#if defined(GGML_USE_HIP) && defined(RDNA3_0)
+    if (preserve_order) {
+        sum = gdn_warp_sum(sum);
+        if constexpr (block_size > WARP_SIZE) {
+            static_assert(block_size <= 1024 && block_size % WARP_SIZE == 0);
+            const int lane = threadIdx.x % WARP_SIZE;
+            if (lane == 0) {
+                shared_sums[threadIdx.x / WARP_SIZE] = sum;
+            }
+            __syncthreads();
+            sum = gdn_warp_sum(lane < block_size / WARP_SIZE ? shared_sums[lane] : 0.0f);
+        }
+        return sum;
+    }
+#endif
+    return block_reduce<block_reduce_method::SUM, block_size>(sum, shared_sums);
+}
+
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
 template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float>
 static __global__ void rms_norm_f32(const T *     x,
@@ -160,6 +180,12 @@ static __global__ void rms_norm_f32(const T *     x,
 
     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
     static_assert(!do_scale || !do_multiply, "fusing scale is not supported with multiplying");
+
+    // Hyper-connections use one scale vector per residual stream, shared across tokens.
+    // Keep the gfx11 sum order for this shape before the next projection quantizes the activations.
+    const bool grouped_weights = std::is_same_v<T, float> && do_multiply && !do_add &&
+            mul_nrows_packed.z > 1 && mul_nrows_packed.z == gridDim.x &&
+            mul_nchannels_packed.z == 1 && mul_nsamples_packed.z == 1;
 
     extern __shared__ float s_sum[];
 
@@ -205,7 +231,7 @@ static __global__ void rms_norm_f32(const T *     x,
                 if constexpr (do_scale && std::is_same_v<T, float> && block_size == WARP_SIZE) {
                     tmp = gdn_warp_sum(tmp);
                 } else {
-                    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+                    tmp = rms_norm_block_sum<block_size>(tmp, s_sum, grouped_weights);
                 }
                 const float scale = rsqrtf(tmp / ncols + eps);
 
@@ -246,7 +272,7 @@ static __global__ void rms_norm_f32(const T *     x,
                 }
 
                 // sum up partial sums
-                tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+                tmp = rms_norm_block_sum<block_size>(tmp, s_sum, grouped_weights);
 
                 const float mean = tmp / ncols;
                 const float scale = rsqrtf(mean + eps);
