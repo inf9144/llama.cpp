@@ -457,6 +457,10 @@ extern "C" ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched
     if (const auto * lattice = ggml_graph_get_tensor(graph, "dflash2_lattice")) {
         ++drafts;
         if (drafts < limit) {
+            if (drafts == 1 && stages && std::getenv("LLAMA_SPEC_DRAFT_STAGE_EARLY")) {
+                // Negative graph indices keep the early draft separate from feature chunks.
+                return compute_with_probe(compute, sched, graph, nullptr, stages, -1, ggml_nrows(lattice));
+            }
             return compute(sched, graph);
         }
         if (chunks == 0) {

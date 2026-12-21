@@ -40,6 +40,17 @@ bool selected(const ggml_tensor * t) {
             return true;
         }
     }
+    static const bool extended = std::getenv("LLAMA_TARGET_TRACE_EXTENDED") != nullptr;
+    if (extended) {
+        static constexpr const char * recurrence[] = {
+            "hc_gate", "linear_attn_qkv_mixed", "z", "conv_output_raw", "final_output",
+        };
+        for (const char * name : recurrence) {
+            if (std::strlen(name) == len && std::strncmp(t->name, name, len) == 0) {
+                return true;
+            }
+        }
+    }
     return false;
 }
 

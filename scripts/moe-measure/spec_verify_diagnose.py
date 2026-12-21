@@ -42,12 +42,12 @@ def trace_launcher(source, folder, library, trace):
     return launch
 
 
-def trace_request(folder, source, preload, env, build, request, label):
+def trace_request(folder, source, preload, env, build, request, label, *, startup_timeout=900):
     trace = folder / 'verify.jsonl'
     launch = trace_launcher(source, folder, preload, trace)
     session = folder / 'server'
     runner.say(f'{label}: trace one original short request on {build}')
-    with diag.server(ROOT, session, launch, candidate=True, env=env, note='DFlash2 verify trace'):
+    with diag.server(ROOT, session, launch, candidate=True, env=env, note='DFlash2 verify trace', timeout=startup_timeout):
         props = json.loads((session / 'props.json').read_text())
         runner.require_runtime_build(props, build)
         trace.touch()

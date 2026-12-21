@@ -1926,3 +1926,15 @@ python3 scripts/moe-measure/upstream_ab.py --rocm "$ROCM_PATH" --jobs 28
 The runner uses the tested 15600/10800 MiB cache budget for both builds. It measures two pairs in alternating order with production sampling and DFlash2, once with cold and warm expert caches and once with a restored long prefix. It creates the long prefix once and restores the same slot in each run. Each variant also answers a short greedy task with a known result.
 
 The handoff keeps the timings, draft counts, actual responses and runtime logs. The report marks changes in the generated work and flags a throughput loss above 10% in both pairs. Inspect the responses and draft acceptance before approving the merge.
+
+### DFlash2 diagnostic batch
+
+Run with a completed short A/B directory and its saved runtime builds. Port 8080 must be free.
+
+```fish
+python3 scripts/moe-measure/spec_verify_batch.py --source-run results/upstream-ab-20261220-160411-973434
+```
+
+The batch verifies both native completions and records draft and target probabilities for every verify round. It locates the first change in proposals or acceptance while the committed prefix still matches. Candidate replays retain the earlier candidate proposals and check the verify history before substituting baseline target features, then baseline injected K/V as well. The batch also compares the grouped target features across extraction layers and samples tensors from both graphs. It runs up to eight short requests with the original build pair and sampling settings.
+
+The handoff keeps the per-step controls, probability traces, tensor samples, and server logs. When the draft tensor callbacks perturb the reference control, the batch retries with a plain feature tape. A failed replay still leaves a handoff and the independent target traces. The large feature and K/V tapes are temporary.
