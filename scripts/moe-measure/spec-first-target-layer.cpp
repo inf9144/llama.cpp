@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -144,6 +145,71 @@ bool capture(ggml_tensor * t, bool ask, void * context) {
     return selected;
 }
 
+ggml_status compute_boundary(decltype(&ggml_backend_sched_graph_compute_async) compute,
+        ggml_backend_sched_t sched, ggml_cgraph * graph, const char * tape, const char * ready) {
+    static int64_t tokens = 0;
+    static int batch = 0;
+    if (!ready || access(ready, F_OK) != 0) {
+        return compute(sched, graph);
+    }
+    const char * expected = std::getenv("LLAMA_SPEC_BOUNDARY_PROMPT_TOKENS");
+    const char * mode = std::getenv("LLAMA_SPEC_BOUNDARY_MODE");
+    char * end = nullptr;
+    const int64_t limit = expected ? std::strtoll(expected, &end, 10) : 0;
+    if (limit <= 0 || *end || !mode) {
+        fail("invalid target boundary configuration");
+    }
+    const bool record = std::strcmp(mode, "record") == 0;
+    const bool replay = std::strcmp(mode, "replay") == 0;
+    if (!record && !replay && std::strcmp(mode, "compare") != 0) {
+        fail("invalid target boundary mode");
+    }
+    if (tokens == limit) {
+        return compute(sched, graph);
+    }
+    constexpr const char * names[] = {"l_last-29", "l_last-30", "l_last-36", "l_last-46"};
+    auto * cut = ggml_graph_get_tensor(graph, names[0]);
+    if (!cut) {
+        return compute(sched, graph);
+    }
+    const int64_t rows = cut->ne[2];
+    if (rows <= 0 || rows > limit - tokens) {
+        fail("target boundary batches do not match the recorded prompt length");
+    }
+
+    const std::string folder = (std::filesystem::path(tape) / std::to_string(batch)).string();
+    if (record) {
+        std::error_code error;
+        if (!std::filesystem::create_directory(folder, error)) {
+            fail("cannot create the target boundary snapshot");
+        }
+    }
+    probe scan = {folder.c_str(), record, replay, {}};
+    for (const char * name : names) {
+        auto * tensor = ggml_graph_get_tensor(graph, name);
+        if (!tensor || !ggml_is_contiguous(tensor) || tensor->ne[2] != rows) {
+            fail(name);
+        }
+        add_point(scan, name, tensor, tensor == cut);
+    }
+
+    std::fprintf(stderr, "spec target boundary: batch=%d tokens=%lld\n", batch, (long long) rows);
+    ggml_backend_sched_set_eval_callback(sched, capture, &scan);
+    const auto status = compute(sched, graph);
+    ggml_backend_sched_set_eval_callback(sched, nullptr, nullptr);
+    if (status == GGML_STATUS_SUCCESS) {
+        if (std::any_of(scan.points.begin(), scan.points.end(), [](const point & p) { return !p.seen; })) {
+            fail("the scheduler did not expose all target boundary tensors");
+        }
+        tokens += rows;
+        ++batch;
+        if (tokens == limit) {
+            std::fprintf(stderr, "spec target boundary: completed %d batches for %lld tokens\n", batch, (long long) tokens);
+        }
+    }
+    return status;
+}
+
 } // namespace
 
 extern "C" ggml_status ggml_backend_graph_compute_async(ggml_backend_t backend, ggml_cgraph * graph) {
@@ -165,6 +231,9 @@ extern "C" ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched
         fail("cannot resolve the scheduler");
     }
     const auto * ready = std::getenv("LLAMA_SPEC_VERIFY_TRACE");
+    if (const auto * boundary = std::getenv("LLAMA_SPEC_BOUNDARY_TAPE")) {
+        return compute_boundary(compute, sched, graph, boundary, ready);
+    }
     const auto * tape = std::getenv("LLAMA_SPEC_FIRST_LAYER_TAPE");
     const auto * placement = std::getenv("LLAMA_SPEC_PREFILL_PLACEMENT");
     static int64_t first_batch = 0;

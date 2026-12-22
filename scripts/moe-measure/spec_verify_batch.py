@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import datetime
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -18,6 +19,7 @@ from rollback_ab import encode, prepare_request
 runner = verify.runner
 SCRIPTS = Path(__file__).resolve().parent
 TRACE_SOURCE = SCRIPTS / 'spec-verify-trace.cpp'
+BOUNDARY_TENSORS = ('l_last-29', 'l_last-30', 'l_last-36', 'l_last-46')
 
 
 @contextmanager
@@ -88,7 +90,72 @@ def selected_features(log, chunks, layers, scope, mask):
                 rows=counts)
 
 
-def collect(out, source, original, request, env, report, *, previous=None):
+def boundary_summary(log, prompt_tokens, mode):
+    markers = list(re.finditer(r'^spec target boundary: batch=(\d+) tokens=([1-9]\d*)$', log, re.M))
+    counts = [int(marker[2]) for marker in markers]
+    if ([int(marker[1]) for marker in markers] != list(range(len(markers))) or sum(counts) != prompt_tokens or
+            f'spec target boundary: completed {len(markers)} batches for {prompt_tokens} tokens\n' not in log):
+        raise ValueError('The target boundary trace did not cover the original prefill')
+    if mode == 'record':
+        return dict(batch_tokens=counts)
+
+    details = []
+    for i, marker in enumerate(markers):
+        end = markers[i + 1].start() if i + 1 < len(markers) else len(log)
+        rows = re.findall(r'^spec first layer tensor: (\S+) (\d+) (\d+) (\S+) (\S+) (\S+) ([01])$',
+                          log[marker.end():end], re.M)
+        if sorted(row[0] for row in rows) != sorted(BOUNDARY_TENSORS):
+            raise ValueError(f'Target boundary batch {i} has incomplete tensor comparisons')
+        stats = {}
+        for name, count, changed, error, norm, peak, restored_flag in rows:
+            restored = restored_flag == '1'
+            if restored != (mode == 'replay' and name == BOUNDARY_TENSORS[0]):
+                raise ValueError(f'Target boundary replay did not use the requested layer in batch {i}')
+            stats[name] = dict(elements=int(count), changed=int(changed), squared_error=float(error),
+                               squared_norm=float(norm), max_abs=float(peak), restored_after_measurement=restored)
+        details.append(stats)
+    summaries = {}
+    for name in BOUNDARY_TENSORS:
+        data = [batch[name] for batch in details]
+        norm = sum(d['squared_norm'] for d in data)
+        summaries[name] = dict(relative_l2=math.sqrt(sum(d['squared_error'] for d in data) / norm) if norm else None,
+                               max_abs=max(d['max_abs'] for d in data))
+    return dict(batch_tokens=counts, batch_tensors=details, tensors=summaries)
+
+
+def capture_target_boundary(scratch, run, validate, libraries, native, selected, report):
+    report['target_boundary'] = results = {}
+    prompt_tokens = report['runs']['native-baseline']['timings']['prompt_n']
+    count = report['runs']['native-baseline']['usage']['completion_tokens']
+    tape = scratch / 'boundary'
+    tape.mkdir()
+    cases = (('target-boundary-reference', 'baseline', 'record'),
+             ('target-boundary-native', 'candidate', 'compare'),
+             ('target-boundary-replay', 'candidate', 'replay'))
+    for label, case, mode in cases:
+        with step(report, label):
+            trace, log = run(label, case, libraries[case], LLAMA_SPEC_BOUNDARY_TAPE=str(tape),
+                             LLAMA_SPEC_BOUNDARY_MODE=mode, LLAMA_SPEC_BOUNDARY_PROMPT_TOKENS=str(prompt_tokens))
+            entry = results[label] = boundary_summary(log, prompt_tokens, mode)
+            out_count = report['runs'][label]['usage']['completion_tokens']
+            entry['first_different_output_token'] = verify.diag.first_difference(native['baseline']['tokens'][:count],
+                                                                                 trace['tokens'][:out_count])
+            entry['decision'] = verify.compare_draft_row(native['baseline'], trace, selected['round'], selected['position'])
+            if mode != 'replay':
+                validate(label, case, native, trace, selected['round'])
+            if mode != 'record':
+                if entry['batch_tokens'] != results['target-boundary-reference']['batch_tokens']:
+                    raise ValueError('Candidate target batches differ from the reference prefill')
+                errors = ', '.join(f'{name}={d["relative_l2"]:.3%}' for name, d in entry['tensors'].items()
+                                   if d['relative_l2'] is not None)
+                row = entry['decision']
+                decision_info = f'q delta={row["q_delta"]:.6g}, p delta={row["p_delta"]}' if row['comparable'] else row['reason']
+                runner.say(f'{label}: relative L2 {errors}. {decision_info}')
+        if mode == 'record' and report['steps'][label] != 'complete':
+            return
+
+
+def collect(out, source, original, request, env, report, *, previous=None, boundary=False):
     builds = original['builds']
     expected = original['pairs']['short'][0]
     launches = {case: (source / f'launch-{case}.fish').read_text() for case in verify.CASES}
@@ -123,9 +190,10 @@ def collect(out, source, original, request, env, report, *, previous=None):
                 label = f'native-{case}'
                 with step(report, label):
                     library = scratch / case / 'libspec-verify.so'
-                    files = [TRACE_SOURCE, SCRIPTS / 'spec-draft-features.cpp']
+                    probe = 'spec-first-target-layer.cpp' if boundary else 'spec-draft-features.cpp'
+                    files = [TRACE_SOURCE, SCRIPTS / probe]
                     headers = ()
-                    if case == 'candidate':
+                    if case == 'candidate' and not boundary:
                         files.append(SCRIPTS / 'spec-draft-history.cpp')
                         headers = ('common/speculative.h', 'common/common.h', 'include/llama-cpp.h')
                     verify.build_trace(library, files, log, builds[case], headers)
@@ -155,8 +223,11 @@ def collect(out, source, original, request, env, report, *, previous=None):
                 runner.say(f'Erste abweichende Verify-Entscheidung in Runde {rounds}, Position {selected["position"] + 1}')
                 report['native_decision'] = verify.compare_draft_row(native['baseline'], native['candidate'],
                                                                      rounds, selected['position'])
-                capture_replays(out, scratch, run, validate, libraries, native, selected, report,
-                                isolate=previous is not None)
+                if boundary:
+                    capture_target_boundary(scratch, run, validate, libraries, native, selected, report)
+                else:
+                    capture_replays(out, scratch, run, validate, libraries, native, selected, report,
+                                    isolate=previous is not None)
             else:
                 runner.say('Die nativen Traces haben keine gemeinsame Verify-Runde mit abweichender Entscheidung')
 
@@ -299,6 +370,8 @@ def main():
     inputs.add_argument('--source-run', type=Path, help='Completed short upstream_ab.py run')
     inputs.add_argument('--isolate-features', type=Path, metavar='BATCH_RUN',
                         help='Reuse a previous batch and replay prompt, verify and layer subsets')
+    inputs.add_argument('--probe-target-boundary', type=Path, metavar='BATCH_RUN',
+                        help='Reuse a previous batch and replay the target residual entering layer 30')
     parser.add_argument('--request', type=Path, default=Path('moe-first-request.json'))
     args = parser.parse_args()
     out = ROOT / 'results' / f'moe-spec-batch-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}'
@@ -306,8 +379,9 @@ def main():
     report = dict(complete=False, builds={}, runs={}, controls={}, replays={}, steps={}, errors={})
     try:
         previous = None
-        if args.isolate_features:
-            folder = (ROOT / args.isolate_features.expanduser()).resolve()
+        batch_run = args.isolate_features or args.probe_target_boundary
+        if batch_run:
+            folder = (ROOT / batch_run.expanduser()).resolve()
             prior = json.loads((folder / 'report.json').read_text())
             if not prior.get('decision'):
                 raise ValueError('Expected a previous diagnostic batch with a shared verify decision to replay')
@@ -333,9 +407,13 @@ def main():
         if runner.port_open():
             raise ValueError('Port 8080 is occupied')
         env = rocm_env(Path(original['sdk']))
-        description = 'Bis zu sieben kurze Läufe. Die nativen Traces werden wiederverwendet.' if previous else 'Bis zu acht kurze Läufe.'
+        if args.probe_target_boundary:
+            description = 'Drei kurze Läufe für den Eingang von Layer 30. Die nativen Traces werden wiederverwendet.'
+        else:
+            description = 'Bis zu sieben kurze Läufe. Die nativen Traces werden wiederverwendet.' if previous else 'Bis zu acht kurze Läufe.'
         runner.say(f'{description} Builds {original["builds"]}')
-        collect(out, source, original, request, env, report, previous=previous)
+        collect(out, source, original, request, env, report, previous=previous,
+                boundary=args.probe_target_boundary is not None)
         report['complete'] = not report['errors']
     except (Exception, KeyboardInterrupt) as exc:
         report['errors']['batch'] = f'{type(exc).__name__}: {exc}'
