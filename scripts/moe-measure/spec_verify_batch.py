@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import tempfile
 
 import spec_verify_diagnose as verify
@@ -69,7 +70,25 @@ def kv_marker(log):
     return int(marker[1])
 
 
-def collect(out, source, original, request, env, report):
+def selected_features(log, chunks, layers, scope, mask):
+    rows = re.findall(r'^spec draft feature selection: (prefill|verify) ([1-9]\d*) ([01]) ([01]+)$', log, re.M)
+    if len(rows) != chunks:
+        raise ValueError('Feature selection did not cover all recorded chunks')
+    counts = {phase: dict(total_rows=0, replaced_rows=0) for phase in ('prefill', 'verify')}
+    for phase, size, applied, recorded in rows:
+        expected = '1' in mask and scope in ('all', phase)
+        if recorded != mask or (applied == '1') != expected:
+            raise ValueError('The feature selection differs from the requested phase or layers')
+        counts[phase]['total_rows'] += int(size)
+        if expected:
+            counts[phase]['replaced_rows'] += int(size)
+    if '1' in mask and not any(value['replaced_rows'] for value in counts.values()):
+        raise ValueError(f'No {scope} feature rows were available to replace')
+    return dict(scope=scope, layers=[layer for layer, bit in zip(layers, mask, strict=True) if bit == '1'],
+                rows=counts)
+
+
+def collect(out, source, original, request, env, report, *, previous=None):
     builds = original['builds']
     expected = original['pairs']['short'][0]
     launches = {case: (source / f'launch-{case}.fish').read_text() for case in verify.CASES}
@@ -101,7 +120,8 @@ def collect(out, source, original, request, env, report):
         native = {}
         with (out / 'trace-build.log').open('wb') as log:
             for case in verify.CASES:
-                with step(report, f'native-{case}'):
+                label = f'native-{case}'
+                with step(report, label):
                     library = scratch / case / 'libspec-verify.so'
                     files = [TRACE_SOURCE, SCRIPTS / 'spec-draft-features.cpp']
                     headers = ()
@@ -110,8 +130,16 @@ def collect(out, source, original, request, env, report):
                         headers = ('common/speculative.h', 'common/common.h', 'include/llama-cpp.h')
                     verify.build_trace(library, files, log, builds[case], headers)
                     libraries[case] = library
-                    label = f'native-{case}'
-                    trace, _ = run(label, case, library)
+                    if previous is None:
+                        trace, _ = run(label, case, library)
+                    else:
+                        folder, recorded = previous
+                        result = report['runs'][label] = recorded['runs'][label]
+                        trace = verify.load_trace(folder / label / 'verify.jsonl', result['timings']['draft_n'])
+                        if len(trace['tokens']) < result['usage']['completion_tokens']:
+                            raise ValueError(f'{label}: the prior trace is incomplete')
+                        (out / label).mkdir()
+                        shutil.copyfile(folder / label / 'verify.jsonl', out / label / 'verify.jsonl')
                     verify.require_same_request(expected[case]['cold'], report['runs'][label], label)
                     native[case] = trace
             if len(native) != len(verify.CASES):
@@ -120,15 +148,20 @@ def collect(out, source, original, request, env, report):
             count = expected['baseline']['cold']['usage']['completion_tokens']
             comparison = report['native_comparison'] = verify.compare(native['baseline'], native['candidate'], count)
             selected = report['decision'] = decision(comparison)
+            if previous is not None and selected != previous[1]['decision']:
+                raise ValueError('The reused traces do not reproduce the prior verify decision')
             rounds = selected['round'] if selected else 1
             if selected:
                 runner.say(f'Erste abweichende Verify-Entscheidung in Runde {rounds}, Position {selected["position"] + 1}')
                 report['native_decision'] = verify.compare_draft_row(native['baseline'], native['candidate'],
                                                                      rounds, selected['position'])
-                capture_replays(out, scratch, run, validate, libraries, native, selected, report)
+                capture_replays(out, scratch, run, validate, libraries, native, selected, report,
+                                isolate=previous is not None)
             else:
                 runner.say('Die nativen Traces haben keine gemeinsame Verify-Runde mit abweichender Entscheidung')
 
+            if previous is not None:
+                return
             targets = {}
             for case in verify.CASES:
                 label = f'target-{case}'
@@ -146,7 +179,7 @@ def collect(out, source, original, request, env, report):
                 report['target_tensors'] = verify.compare_tensors(targets['baseline'], targets['candidate'])
 
 
-def capture_replays(out, scratch, run, validate, libraries, native, selected, report):
+def capture_replays(out, scratch, run, validate, libraries, native, selected, report, *, isolate=False):
     rounds = selected['round']
     features, kv = (str(scratch / name) for name in ('baseline.features', 'baseline.kv'))
     projection = str(out / 'reference-projection.bin')
@@ -172,12 +205,13 @@ def capture_replays(out, scratch, run, validate, libraries, native, selected, re
     baseline = None
     reference = None
     label = 'reference-features'
-    with step(report, label):
-        chunks, layers, log = capture_reference(label, **stage_options, LLAMA_SPEC_DRAFT_KV_RECORD=kv,
-                                                LLAMA_SPEC_DRAFT_STAGE_TRACE=str(out / label / 'draft-stages.tsv'))
-        tensors = kv_marker(log)
-        baseline = verify.read_trace(out / label / 'draft-stages.tsv')
-        reference = chunks, layers
+    if not isolate:
+        with step(report, label):
+            chunks, layers, log = capture_reference(label, **stage_options, LLAMA_SPEC_DRAFT_KV_RECORD=kv,
+                                                    LLAMA_SPEC_DRAFT_STAGE_TRACE=str(out / label / 'draft-stages.tsv'))
+            tensors = kv_marker(log)
+            baseline = verify.read_trace(out / label / 'draft-stages.tsv')
+            reference = chunks, layers
     if baseline is None:
         # A tensor callback can break a fusion. Keep a plain feature replay available in that case.
         with step(report, 'reference-features-only'):
@@ -190,14 +224,35 @@ def capture_replays(out, scratch, run, validate, libraries, native, selected, re
     report['feature_chunks'] = chunks
     if rounds > 1:
         options['LLAMA_SPEC_DRAFT_HISTORY'] = str(history)
-    cases = [
-        ('candidate-feature-deltas', {'LLAMA_SPEC_DRAFT_COMPARE_LAYERS': str(len(layers))}),
-        ('candidate-reference-features', {}),
-    ]
+    if isolate:
+        width = len(layers)
+        all_layers = '1' * width
+        selections = [
+            ('candidate-no-feature-changes', 'all', '0' * width),
+            ('candidate-reference-features', 'all', all_layers),
+            ('candidate-prefill-features', 'prefill', all_layers),
+        ]
+        if rounds > 1:
+            selections.append(('candidate-verify-features', 'verify', all_layers))
+        if width > 1:
+            early = (width + 1) // 2
+            late = width - early
+            selections.extend([
+                ('candidate-prefill-early-layers', 'prefill', '1' * early + '0' * late),
+                ('candidate-prefill-late-layers', 'prefill', '0' * early + '1' * late),
+            ])
+        cases = [(name, dict(LLAMA_SPEC_DRAFT_FEATURE_SCOPE=scope, LLAMA_SPEC_DRAFT_FEATURE_MASK=mask))
+                 for name, scope, mask in selections]
+    else:
+        cases = [
+            ('candidate-feature-deltas', {'LLAMA_SPEC_DRAFT_COMPARE_LAYERS': str(len(layers))}),
+            ('candidate-reference-features', {}),
+        ]
     if baseline is not None:
         report['injected_kv_tensors'] = tensors
         options.update(stage_options)
         cases.append(('candidate-reference-features-kv', {'LLAMA_SPEC_DRAFT_KV_REPLAY': kv}))
+    baseline_count = report['runs']['native-baseline']['usage']['completion_tokens']
     for label, probe in cases:
         with step(report, label):
             if baseline is not None:
@@ -206,6 +261,10 @@ def capture_replays(out, scratch, run, validate, libraries, native, selected, re
                              LLAMA_SPEC_DRAFT_FEATURES_REPLAY=features)
             entry = report['replays'][label] = verify.compare_draft_row(native['baseline'], trace, rounds,
                                                                        selected['position'])
+            count = report['runs'][label]['usage']['completion_tokens']
+            entry['first_different_output_token'] = verify.diag.first_difference(native['baseline']['tokens'][:baseline_count],
+                                                                                 trace['tokens'][:count])
+            entry['verify_rounds'] = len(trace['rounds'])
             previous = entry['history_control'] = check_control(native['candidate'], trace, rounds - 1)
             if not previous['passed']:
                 raise ValueError('The replay changed the preceding native candidate verify history')
@@ -219,6 +278,11 @@ def capture_replays(out, scratch, run, validate, libraries, native, selected, re
             if 'LLAMA_SPEC_DRAFT_COMPARE_LAYERS' in probe:
                 validate(label, 'candidate', native, trace, rounds)
                 entry['layer_feature_deltas'] = verify.measure_feature_error(log, layers, chunks)
+            if isolate:
+                entry['feature_selection'] = selected_features(log, chunks, layers, probe['LLAMA_SPEC_DRAFT_FEATURE_SCOPE'],
+                                                               probe['LLAMA_SPEC_DRAFT_FEATURE_MASK'])
+                if label == 'candidate-no-feature-changes':
+                    validate(label, 'candidate', native, trace, rounds)
             if baseline is not None:
                 match = re.search(r'^spec draft projection: (\{.*\})$', log, re.M)
                 if not match:
@@ -231,14 +295,28 @@ def capture_replays(out, scratch, run, validate, libraries, native, selected, re
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--source-run', type=Path, required=True, help='Completed short upstream_ab.py run')
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument('--source-run', type=Path, help='Completed short upstream_ab.py run')
+    inputs.add_argument('--isolate-features', type=Path, metavar='BATCH_RUN',
+                        help='Reuse a previous batch and replay prompt, verify and layer subsets')
     parser.add_argument('--request', type=Path, default=Path('moe-first-request.json'))
     args = parser.parse_args()
-    source = (ROOT / args.source_run.expanduser()).resolve()
     out = ROOT / 'results' / f'moe-spec-batch-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}'
     out.mkdir(parents=True)
-    report = dict(complete=False, source_run=str(source), builds={}, runs={}, controls={}, replays={}, steps={}, errors={})
+    report = dict(complete=False, builds={}, runs={}, controls={}, replays={}, steps={}, errors={})
     try:
+        previous = None
+        if args.isolate_features:
+            folder = (ROOT / args.isolate_features.expanduser()).resolve()
+            prior = json.loads((folder / 'report.json').read_text())
+            if not prior.get('decision'):
+                raise ValueError('Expected a previous diagnostic batch with a shared verify decision to replay')
+            source = Path(prior['source_run'])
+            previous = folder, prior
+            report['previous_batch'] = str(folder)
+        else:
+            source = (ROOT / args.source_run.expanduser()).resolve()
+        report['source_run'] = str(source)
         original = json.loads((source / 'report.json').read_text())
         if not original.get('complete') or not original.get('pairs', {}).get('short'):
             raise ValueError('Expected a complete short A/B run')
@@ -249,11 +327,15 @@ def main():
         if digest != original['request_sha256']['short']:
             raise ValueError('Request differs from the original A/B workload')
         report['request_sha256'] = digest
+        if previous and (prior['builds'] != report['builds'] or prior['revisions'] != report['revisions'] or
+                         prior['request_sha256'] != digest):
+            raise ValueError('Previous verify traces differ from the original workload or runtime builds')
         if runner.port_open():
             raise ValueError('Port 8080 is occupied')
         env = rocm_env(Path(original['sdk']))
-        runner.say(f'Bis zu acht kurze Läufe mit {original["builds"]}')
-        collect(out, source, original, request, env, report)
+        description = 'Bis zu sieben kurze Läufe. Die nativen Traces werden wiederverwendet.' if previous else 'Bis zu acht kurze Läufe.'
+        runner.say(f'{description} Builds {original["builds"]}')
+        collect(out, source, original, request, env, report, previous=previous)
         report['complete'] = not report['errors']
     except (Exception, KeyboardInterrupt) as exc:
         report['errors']['batch'] = f'{type(exc).__name__}: {exc}'

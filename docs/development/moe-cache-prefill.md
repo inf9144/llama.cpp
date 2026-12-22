@@ -1938,3 +1938,11 @@ python3 scripts/moe-measure/spec_verify_batch.py --source-run results/upstream-a
 The batch verifies both native completions and records draft and target probabilities for every verify round. It locates the first change in proposals or acceptance while the committed prefix still matches. Candidate replays retain the earlier candidate proposals and check the verify history before substituting baseline target features, then baseline injected K/V as well. The batch also compares the grouped target features across extraction layers and samples tensors from both graphs. It runs up to eight short requests with the original build pair and sampling settings.
 
 The handoff keeps the per-step controls, probability traces, tensor samples, and server logs. When the draft tensor callbacks perturb the reference control, the batch retries with a plain feature tape. A failed replay still leaves a handoff and the independent target traces. The large feature and K/V tapes are temporary.
+
+Use the directory from that diagnostic batch to find which target features affect the verify decision.
+
+```fish
+python3 scripts/moe-measure/spec_verify_batch.py --isolate-features results/moe-spec-batch-20261222-125837-169157
+```
+
+This mode reuses the recorded native verify histories and captures one reference tape. It compares all reference features, just the rows available before the first draft, just later verify rows, and the earlier and later extraction layers within the rows available before the first draft. The control confirms that reading the tape with an empty selection reproduces the candidate. The report lists the layers and row counts replayed by each case.

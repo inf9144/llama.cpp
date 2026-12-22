@@ -32,7 +32,23 @@ struct feature_chunk {
     bool match_prefix = false;
     bool different_input = false;
     int compare_layers = 0;
+    std::string_view layer_mask;
+    const char * phase = nullptr;
+    bool replace = true;
 };
+
+void keep_unselected_layers(std::vector<float> & reference, const std::vector<float> & native,
+                            size_t rows, std::string_view mask) {
+    const size_t width = reference.size() / rows / mask.size();
+    for (size_t row = 0; row < rows; ++row) {
+        for (size_t layer = 0; layer < mask.size(); ++layer) {
+            if (mask[layer] == '0') {
+                const size_t offset = (row * mask.size() + layer) * width;
+                std::copy_n(native.data() + offset, width, reference.data() + offset);
+            }
+        }
+    }
+}
 
 void compare_features(const std::vector<float> & reference, const std::vector<float> & actual,
                       size_t rows, int layers) {
@@ -121,13 +137,20 @@ void transfer(feature_chunk & chunk) {
         }
         if (chunk.compare_layers > 0) {
             compare_features(saved_values, values, shape[0], chunk.compare_layers);
-        } else {
+        } else if (chunk.replace) {
+            if (!chunk.layer_mask.empty() && chunk.layer_mask.find('0') != std::string_view::npos) {
+                keep_unselected_layers(saved_values, values, shape[0], chunk.layer_mask);
+            }
             float delta = 0.0f;
             for (size_t i = 0; i < values.size(); ++i) {
                 delta = std::max(delta, std::fabs(values[i] - saved_values[i]));
             }
             ggml_backend_tensor_set(chunk.features, saved_values.data(), 0, saved_values.size() * sizeof(saved_values[0]));
             std::fprintf(stderr, "spec draft features: replayed %lld rows, max input delta %.9g\n", (long long) shape[0], delta);
+        }
+        if (chunk.phase) {
+            std::fprintf(stderr, "spec draft feature selection: %s %lld %d %.*s\n", chunk.phase,
+                    (long long) shape[0], int(chunk.replace), int(chunk.layer_mask.size()), chunk.layer_mask.data());
         }
     } else if (std::fwrite(shape.data(), sizeof(shape[0]), shape.size(), chunk.stream) != shape.size() ||
                std::fwrite(pos.data(), sizeof(pos[0]), pos.size(), chunk.stream) != pos.size() ||
@@ -515,6 +538,22 @@ extern "C" ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched
         chunk.compare_layers = compare_layers ? std::atoi(compare_layers) : 0;
         if (compare_layers && (!replay || chunk.compare_layers <= 0)) {
             fail("invalid target feature comparison");
+        }
+        if (const char * scope = std::getenv("LLAMA_SPEC_DRAFT_FEATURE_SCOPE")) {
+            const char * mask = std::getenv("LLAMA_SPEC_DRAFT_FEATURE_MASK");
+            const std::string_view selection(scope);
+            if (!replay || !match_prefix || compare_layers || kv_replay || !mask || !*mask ||
+                    (selection != "all" && selection != "prefill" && selection != "verify")) {
+                fail("invalid scoped feature replay");
+            }
+            chunk.phase = drafts == 0 ? "prefill" : "verify";
+            chunk.layer_mask = mask;
+            if (chunk.layer_mask.find_first_not_of("01") != std::string_view::npos ||
+                    ggml_nrows(features) <= 0 || size_t(features->ne[0]) % chunk.layer_mask.size() != 0) {
+                fail("feature mask does not match the flattened target layers");
+            }
+            chunk.replace = (selection == "all" || selection == chunk.phase) &&
+                    chunk.layer_mask.find('1') != std::string_view::npos;
         }
         ++chunks;
         if (features->op == GGML_OP_NONE) {
