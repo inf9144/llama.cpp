@@ -2910,7 +2910,7 @@ static int test_kq_derived(size_t seed, float stdev) {
 }
 
 // Substitute the CPU sparse result at each QSA attention boundary, then compare full-model logits.
-// The production CPU graph keeps its dense fallback; this oracle needs no dispatch override.
+// Use the CPU dense-mask path as the independent reference, even on backends with grouped KV rows.
 static int test_qsa_sparse(size_t seed, float stdev) {
     auto meta = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
     auto model_and_ctx = get_model_and_ctx(meta.get(), nullptr, seed, stdev, {});
@@ -2933,6 +2933,7 @@ static int test_qsa_sparse(size_t seed, float stdev) {
         cp.n_seq_max = 2;
         cp.n_rs_seq = 3;
         cp.kv_unified = true;
+        cp.offload_kqv = false; // keep the dense selection mask for the sparse oracle
         cp.n_threads = cp.n_threads_batch = 2;
         cp.type_k = cp.type_v = type;
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;

@@ -68,7 +68,7 @@ def check_answer(folder, timeout):
     return isinstance(value, dict) and value == {"remaining": 25} and type(value["remaining"]) is int
 
 
-def check_kernels(directory, revision, env, jobs, out):
+def check_kernels(directory, revision, env, jobs, out, report, start_at=None):
     source = directory / "source"
     build = directory / "build"
     if git(source, "status", "--porcelain") or git(source, "branch", "--show-current"):
@@ -76,9 +76,6 @@ def check_kernels(directory, revision, env, jobs, out):
     if git(source, "rev-parse", "HEAD") != revision:
         subprocess.run(["git", "-C", str(source), "checkout", "--detach", revision], check=True)
     gpu_tests = ("test-moe-stream", "test-hip-mmf-thin", "test-hip-mmvq-moe", "test-qsa-select")
-    build_targets(source, build, env, jobs, False, (*gpu_tests, "test-llama-archs", "test-qwen38-codex-template"),
-                  extra=("-DLLAMA_BUILD_TOOLS=ON", "-DLLAMA_BUILD_SERVER=ON", "-DLLAMA_BUILD_TESTS=ON",
-                         "-DLLAMA_BUILD_UI=OFF", "-DLLAMA_USE_PREBUILT_UI=OFF"), log=out / "build.log")
     tests = [(name, ["--backend", device], f"{name}-{device}")
              for device in ("ROCm0", "ROCm1") for name in gpu_tests]
     tests.extend([
@@ -86,12 +83,26 @@ def check_kernels(directory, revision, env, jobs, out):
         ("test-llama-archs", ["--test-qsa-sparse", "-s", "42"], "qsa-sparse"),
         ("test-qwen38-codex-template", [], "qwen38-codex-template"),
     ])
+    if start_at is not None:
+        first = next((i for i, (_, _, label) in enumerate(tests) if label == start_at), None)
+        if first is None:
+            raise ValueError(f"Unbekannter Kerneltest: {start_at}")
+        for _, _, label in tests[:first]:
+            report[label] = "skipped"
+            runner.say(f"{label}: übersprungen (vorheriger Lauf)")
+        tests = tests[first:]
+    targets = tuple(dict.fromkeys(name for name, _, _ in tests))
+    build_targets(source, build, env, jobs, False, targets,
+                  extra=("-DLLAMA_BUILD_TOOLS=ON", "-DLLAMA_BUILD_SERVER=ON", "-DLLAMA_BUILD_TESTS=ON",
+                         "-DLLAMA_BUILD_UI=OFF", "-DLLAMA_USE_PREBUILT_UI=OFF"), log=out / "build.log")
     for name, options, label in tests:
         logfile = out / f"{label}.log"
+        report[label] = "started"
         runner.say(f"GPU/Kompatibilitätstest {label}: {logfile}")
         with logfile.open("w") as log:
             subprocess.run([str(build / "bin" / name), *options], cwd=source, env=env,
                            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600)
+        report[label] = "passed"
         runner.say(f"{label}: OK")
 
 
@@ -110,7 +121,10 @@ def main():
     parser.add_argument("--cache-mib", default="15600,10800")
     parser.add_argument("--request-timeout", type=int, default=1800)
     parser.add_argument("--check-merge", action="store_true", help="Kerneltests und breiter DFlash-/Target-A/B nach kurzem A/B")
+    parser.add_argument("--check-from", help="Kerneltests ab diesem Namen fortsetzen; frühere Tests werden als übersprungen protokolliert")
     args = parser.parse_args()
+    if args.check_from and not args.check_merge:
+        parser.error("--check-from benötigt --check-merge")
     if args.check_merge and args.case == "long":
         parser.error("--check-merge benötigt --case short oder both")
     if (args.pairs < 2 or args.pairs % 2 or args.jobs < 1 or args.min_context < 1 or args.request_timeout < 1 or
@@ -146,7 +160,8 @@ def main():
             binaries, builds = build_pair(directory, env, args.jobs, revisions=revisions, reuse_baseline=True,
                                           build_log=out / "build.log")
             if args.check_merge:
-                check_kernels(directory, revisions["candidate"], env, args.jobs, out)
+                report["kernel_checks"] = {}
+                check_kernels(directory, revisions["candidate"], env, args.jobs, out, report["kernel_checks"], args.check_from)
         payloads = {name: encode(req) for name, req in requests.items()}
         report.update(builds=builds, sdk=env["ROCM_PATH"],
                       request_sha256={k: hashlib.sha256(v).hexdigest() for k, v in payloads.items()})
