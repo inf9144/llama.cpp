@@ -3,6 +3,14 @@
 #include "mmid.cuh"
 
 #if defined(GGML_USE_HIP)
+bool ggml_cuda_mmf_thin_shape(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    return src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ggml_is_matrix(src0) && ggml_is_matrix(src1) && ggml_is_matrix(dst) &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+        src0->ne[0] >= 8192 && src0->ne[0] <= 65536 && src0->ne[0] % 512 == 0 &&
+        src0->ne[1] >= MMF_ROWS_PER_BLOCK && src0->ne[1] <= 512 && src0->ne[1] % MMF_ROWS_PER_BLOCK == 0;
+}
+
 bool ggml_cuda_mul_mat_f_thin_silu(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         float scale, float bias) {
     const auto & info = ggml_cuda_info().devices[ctx.device];
@@ -114,7 +122,7 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
 
         ggml_cuda_launch_mm_ids_helper(ids_d, ids_src_compact_dev.get(), ids_dst_compact_dev.get(), tile_spec_dev.get(),
             static_cast<int>(n_experts), static_cast<int>(n_tokens), static_cast<int>(n_expert_used), static_cast<int>(ne11), 16,
-            si1, sis1, /*write_inverse =*/ false, dst_d, static_cast<int>(ne0), stride_channel_dst, stride_col_dst, ctx.stream());
+            si1, sis1, /*write_inverse =*/ false, dst_d, static_cast<int>(ne0), stride_channel_dst, stride_col_dst, GGML_TYPE_F32, ctx.stream());
         CUDA_CHECK(cudaGetLastError());
 
         ids_info.ids_src_compact = ids_src_compact_dev.get();

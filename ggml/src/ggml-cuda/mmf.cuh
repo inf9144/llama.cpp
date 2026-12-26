@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "mm.cuh"
 #include "mma.cuh"
 #include "mmid.cuh"
 #include "convert.cuh"
@@ -43,23 +43,6 @@ struct mmf_ids_data {
     int max_tiles = 0;
     int sis1 = 0;
 };
-
-void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
-
-#if defined(GGML_USE_HIP)
-static inline bool ggml_cuda_mmf_thin_shape(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
-    return src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-        ggml_is_matrix(src0) && ggml_is_matrix(src1) && ggml_is_matrix(dst) &&
-        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
-        src0->ne[0] >= 8192 && src0->ne[0] <= 65536 && src0->ne[0] % 512 == 0 &&
-        src0->ne[1] >= MMF_ROWS_PER_BLOCK && src0->ne[1] <= 512 && src0->ne[1] % MMF_ROWS_PER_BLOCK == 0;
-}
-
-bool ggml_cuda_mul_mat_f_thin_silu(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
-        float scale, float bias);
-#endif
-
-bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const int64_t * scr0_ne, const size_t * src0_nb, const int src1_ncols, bool mul_mat_id);
 
 template <typename T, int rows_per_block, int cols_per_block, int nwarps, bool split_k = false>
 __launch_bounds__(ggml_cuda_get_physical_warp_size()*(split_k ? 1 : nwarps), 1)
@@ -826,12 +809,14 @@ static void mul_mat_f_switch_rows_per_block(
                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, stream, ids_data);
         } break;
+#ifdef GGML_USE_HIP
         case MMF_ROWS_PER_BLOCK_CDNA: {
             mul_mat_f_switch_cols_per_block<T, MMF_ROWS_PER_BLOCK_CDNA>(
                 x, y, ids, dst, ncols_x, nrows_x, ncols_dst, stride_row, stride_col_y, stride_col_dst,
                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, stream, ids_data);
         } break;
+#endif // GGML_USE_HIP
         default:
             GGML_ABORT("unsupported rows_per_block: %i", rows_per_block);
     }
@@ -847,21 +832,21 @@ static void mul_mat_f_switch_rows_per_block(
         cudaStream_t stream, const mmf_ids_data * ids_data);
 
 #if !defined(GGML_USE_MUSA)
-#define DECL_MMF_CASE_EXTERN(ncols_dst) \
-    extern DECL_MMF_CASE_HELPER(float, MMF_ROWS_PER_BLOCK, ncols_dst) \
-    extern DECL_MMF_CASE_HELPER(half2, MMF_ROWS_PER_BLOCK, ncols_dst) \
-    extern DECL_MMF_CASE_HELPER(nv_bfloat162, MMF_ROWS_PER_BLOCK, ncols_dst) \
-    extern DECL_MMF_CASE_HELPER(float, MMF_ROWS_PER_BLOCK_CDNA, ncols_dst) \
-    extern DECL_MMF_CASE_HELPER(half2, MMF_ROWS_PER_BLOCK_CDNA, ncols_dst) \
-    extern DECL_MMF_CASE_HELPER(nv_bfloat162, MMF_ROWS_PER_BLOCK_CDNA, ncols_dst)
+#define DECL_MMF_CASE_ROWS(prefix, rows, cols) \
+    prefix DECL_MMF_CASE_HELPER(float, rows, cols) \
+    prefix DECL_MMF_CASE_HELPER(half2, rows, cols) \
+    prefix DECL_MMF_CASE_HELPER(nv_bfloat162, rows, cols)
 
-#define DECL_MMF_CASE(ncols_dst) \
-    DECL_MMF_CASE_HELPER(float, MMF_ROWS_PER_BLOCK, ncols_dst) \
-    DECL_MMF_CASE_HELPER(half2, MMF_ROWS_PER_BLOCK, ncols_dst) \
-    DECL_MMF_CASE_HELPER(nv_bfloat162, MMF_ROWS_PER_BLOCK, ncols_dst) \
-    DECL_MMF_CASE_HELPER(float, MMF_ROWS_PER_BLOCK_CDNA, ncols_dst) \
-    DECL_MMF_CASE_HELPER(half2, MMF_ROWS_PER_BLOCK_CDNA, ncols_dst) \
-    DECL_MMF_CASE_HELPER(nv_bfloat162, MMF_ROWS_PER_BLOCK_CDNA, ncols_dst)
+#ifdef GGML_USE_HIP
+#define DECL_MMF_CASE_ALL(prefix, cols) \
+    DECL_MMF_CASE_ROWS(prefix, MMF_ROWS_PER_BLOCK, cols) \
+    DECL_MMF_CASE_ROWS(prefix, MMF_ROWS_PER_BLOCK_CDNA, cols)
+#else
+#define DECL_MMF_CASE_ALL(prefix, cols) DECL_MMF_CASE_ROWS(prefix, MMF_ROWS_PER_BLOCK, cols)
+#endif
+
+#define DECL_MMF_CASE_EXTERN(cols) DECL_MMF_CASE_ALL(extern, cols)
+#define DECL_MMF_CASE(cols)        DECL_MMF_CASE_ALL(, cols)
 
 DECL_MMF_CASE_EXTERN(1);
 DECL_MMF_CASE_EXTERN(2);

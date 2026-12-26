@@ -1,6 +1,7 @@
 #pragma once
 
-#include "common.cuh"
+#include "mm.cuh"
+#include "quantize-types.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 

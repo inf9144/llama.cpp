@@ -10,15 +10,16 @@ import re
 import statistics
 import subprocess
 import tempfile
+import sys
 
 import completion_diagnose as diag
 from gdn_ab import build_pair, git
-from rocm_build import ROOT, SDK, build_lock, rocm_env
+from rocm_build import ROOT, SDK, build_lock, build_targets, rocm_env
 from rollback_ab import SLOT, encode, launcher, prepare_request
 
 runner = diag.runner
-BASELINE = "090b6d48c4ab84caca7355d7b1eb3bebf6c48466"
-UPSTREAM = "b7eeced21d8310ff20ff920138e25fd64bfa070d"
+BASELINE = "8879c9d56f6118b8d8933948925e040efbfa166e"
+UPSTREAM = "1c67757a4997c0942977c612328d8d9118549994"
 VARIANTS = ("baseline", "candidate")
 
 
@@ -67,10 +68,37 @@ def check_answer(folder, timeout):
     return isinstance(value, dict) and value == {"remaining": 25} and type(value["remaining"]) is int
 
 
+def check_kernels(directory, revision, env, jobs, out):
+    source = directory / "source"
+    build = directory / "build"
+    if git(source, "status", "--porcelain") or git(source, "branch", "--show-current"):
+        raise ValueError(f"{source} muss ein sauberer, separater Worktree ohne aktiven Branch sein.")
+    if git(source, "rev-parse", "HEAD") != revision:
+        subprocess.run(["git", "-C", str(source), "checkout", "--detach", revision], check=True)
+    gpu_tests = ("test-moe-stream", "test-hip-mmf-thin", "test-hip-mmvq-moe", "test-qsa-select")
+    build_targets(source, build, env, jobs, False, (*gpu_tests, "test-llama-archs", "test-qwen38-codex-template"),
+                  extra=("-DLLAMA_BUILD_TOOLS=ON", "-DLLAMA_BUILD_SERVER=ON", "-DLLAMA_BUILD_TESTS=ON",
+                         "-DLLAMA_BUILD_UI=OFF", "-DLLAMA_USE_PREBUILT_UI=OFF"), log=out / "build.log")
+    tests = [(name, ["--backend", device], f"{name}-{device}")
+             for device in ("ROCm0", "ROCm1") for name in gpu_tests]
+    tests.extend([
+        ("test-llama-archs", ["--test-moe-cache-prefill", "-s", "42"], "moe-cache-prefill"),
+        ("test-llama-archs", ["--test-qsa-sparse", "-s", "42"], "qsa-sparse"),
+        ("test-qwen38-codex-template", [], "qwen38-codex-template"),
+    ])
+    for name, options, label in tests:
+        logfile = out / f"{label}.log"
+        runner.say(f"GPU/Kompatibilitätstest {label}: {logfile}")
+        with logfile.open("w") as log:
+            subprocess.run([str(build / "bin" / name), *options], cwd=source, env=env,
+                           stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600)
+        runner.say(f"{label}: OK")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rocm", type=Path, default=SDK)
-    parser.add_argument("--build-dir", type=Path, default=ROOT / "build-rocm-upstream-ab-20261204")
+    parser.add_argument("--build-dir", type=Path, default=ROOT / "build-rocm-upstream-ab-20261226")
     parser.add_argument("--jobs", type=int, default=28)
     parser.add_argument("--pairs", type=int, default=2, help="Gerade Anzahl A/B-Paare pro Fall")
     parser.add_argument("--case", choices=("both", "short", "long"), default="both")
@@ -81,7 +109,10 @@ def main():
     parser.add_argument("--min-context", type=int, default=98304)
     parser.add_argument("--cache-mib", default="15600,10800")
     parser.add_argument("--request-timeout", type=int, default=1800)
+    parser.add_argument("--check-merge", action="store_true", help="Kerneltests und breiter DFlash-/Target-A/B nach kurzem A/B")
     args = parser.parse_args()
+    if args.check_merge and args.case == "long":
+        parser.error("--check-merge benötigt --case short oder both")
     if (args.pairs < 2 or args.pairs % 2 or args.jobs < 1 or args.min_context < 1 or args.request_timeout < 1 or
             (args.repeat_prefix is not None and args.repeat_prefix < 1) or
             not re.fullmatch(r"[1-9]\d*,[1-9]\d*", args.cache_mib)):
@@ -114,6 +145,8 @@ def main():
         with build_lock(directory):
             binaries, builds = build_pair(directory, env, args.jobs, revisions=revisions, reuse_baseline=True,
                                           build_log=out / "build.log")
+            if args.check_merge:
+                check_kernels(directory, revisions["candidate"], env, args.jobs, out)
         payloads = {name: encode(req) for name, req in requests.items()}
         report.update(builds=builds, sdk=env["ROCM_PATH"],
                       request_sha256={k: hashlib.sha256(v).hexdigest() for k, v in payloads.items()})
@@ -204,7 +237,13 @@ def main():
         runner.say(report["error"])
     runner.json_write(out / "report.json", report)
     print(f"Handoff-Archiv {runner.archive_suite(out)}")
-    return 0 if report["complete"] and not report["review"] else 1
+    status = 0 if report["complete"] and not report["review"] else 1
+    if report["complete"] and args.check_merge:
+        extra = subprocess.run([sys.executable, str(ROOT / "scripts/moe-measure/upstream_acceptance_ab.py"),
+                                "--source-run", str(out), "--request", str(args.request), "--pairs", str(args.pairs),
+                                "--request-timeout", str(args.request_timeout), "--short-only", "--repeat-architecture"])
+        status = status or extra.returncode
+    return status
 
 
 if __name__ == "__main__":

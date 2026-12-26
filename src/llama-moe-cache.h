@@ -54,7 +54,7 @@ enum llama_moe_cache_scale {
     LLAMA_MOE_CACHE_SCALE_COUNT,
 };
 
-// keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
+// keeps recently and repeatedly used experts of MoE layers in CPU memory (host or other CPU buffers) in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
 // for small ubatches the device does both within the graph, if it implements the ops and can read the host experts
 class llama_moe_cache {
@@ -75,6 +75,8 @@ public:
     ggml_tensor * lookup_slots(ggml_context * ctx, ggml_tensor * map, ggml_tensor * ids, int32_t il, int32_t n_used) const;
     void begin_compute(ggml_cgraph * graph);
     void synchronize();
+    // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
+    static bool required(const llama_model & model);
 
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;

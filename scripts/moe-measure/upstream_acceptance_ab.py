@@ -205,6 +205,7 @@ def main():
     modes.add_argument("--short-only", action="store_true")
     modes.add_argument("--confirm-architecture", action="store_true",
                        help="Repeat the short DFlash sequence, then repeat the architecture request twice")
+    parser.add_argument("--repeat-architecture", action="store_true", help="Repeat architecture twice in the full short suite")
     parser.add_argument("--request-timeout", type=int, default=1800)
     args = parser.parse_args()
     if args.pairs < 2 or args.pairs % 2 or min(args.repeat_prefix, args.min_context, args.request_timeout) < 1:
@@ -227,9 +228,10 @@ def main():
     short.update(extra)
     long = prepare_request(ROOT / args.request.expanduser(), args.repeat_prefix, 256)
     cases = {"short-dflash": short, "short-target-only": {"original": dict(original, temperature=0.0)}}
-    if args.confirm_architecture:
+    if args.confirm_architecture or args.repeat_architecture:
         # Keep the initial request order and expert-cache history from the acceptance test.
         short.update({f"architecture-repeat-{i}": dict(short["architecture"]) for i in (1, 2)})
+    if args.confirm_architecture:
         cases = {"short-dflash": short}
     elif not args.short_only:
         cases["long-restored"] = {"original": long}
@@ -237,7 +239,7 @@ def main():
     out.mkdir(parents=True)
     report = dict(complete=False, source_run=str(source), builds=builds, revisions=old["revisions"],
                   sdk=old["sdk"], cache_mib=old["cache_mib"], pairs={}, summary={},
-                  quality={}, warmups={}, reviews=[], confirm_architecture=args.confirm_architecture, request_sha256={
+                  quality={}, warmups={}, reviews=[], confirm_architecture=args.confirm_architecture, repeat_architecture=args.repeat_architecture, request_sha256={
                       case: {name: hashlib.sha256(encode(req)).hexdigest() for name, req in reqs.items()}
                       for case, reqs in cases.items()})
     timeout = args.request_timeout
@@ -254,7 +256,7 @@ def main():
 
                 def send(name, request, min_cached=0, *, measurement=True):
                     observer = (observe_system(folder / f"{name}-system.jsonl")
-                                if args.confirm_architecture and name.startswith("architecture") else nullcontext())
+                                if (args.confirm_architecture or args.repeat_architecture) and name.startswith("architecture") else nullcontext())
                     with observer:
                         result = runner.send_request(encode(request), folder / name, timeout, min_cached_tokens=min_cached)
                     t = result["timings"]
