@@ -158,6 +158,31 @@ ggml_tensor * hc_residual(ggml_tensor * tensor) {
     fail("unexpected target hyper-connection operation");
 }
 
+// The scheduler may already have redirected cross-backend operands to a copy.
+// Inspect (and observe) the original producer in the target graph.
+ggml_tensor * sweep_producer(ggml_cgraph * graph, ggml_tensor * tensor) {
+    if (!tensor || tensor->op != GGML_OP_NONE) {
+        return tensor;
+    }
+    const std::string name = tensor->name;
+    const auto first = name.find('#');
+    const auto last = name.rfind('#');
+    if (first == std::string::npos || first == last) {
+        return tensor;
+    }
+    const auto tail = name.substr(last + 1);
+    const bool copy_index = !tail.empty() && tail.find_first_not_of("0123456789") == std::string::npos;
+    // Baseline and candidate use backend#source#copy; the candidate can also
+    // use s<split>#backend#source for per-split copies.
+    const auto source = copy_index ? name.substr(first + 1, last - first - 1) : tail;
+    auto * original = ggml_graph_get_tensor(graph, source.c_str());
+    if (original && original->op != GGML_OP_NONE && original->type == tensor->type &&
+            ggml_are_same_shape(original, tensor) && ggml_are_same_stride(original, tensor)) {
+        return original;
+    }
+    return tensor;
+}
+
 void add_sweep_points(probe & scan, ggml_cgraph * graph, int64_t rows) {
     auto add = [&](const std::string & name, ggml_tensor * tensor, bool residual) {
         if (!tensor || !ggml_is_contiguous(tensor) || (residual ? tensor->ne[2] != rows : tensor->ne[1] != rows)) {
@@ -171,17 +196,22 @@ void add_sweep_points(probe & scan, ggml_cgraph * graph, int64_t rows) {
     for (int layer = 0; layer <= 46; ++layer) {
         const auto suffix = "-" + std::to_string(layer);
         auto * output = ggml_graph_get_tensor(graph, ("l_last" + suffix).c_str());
-        auto * mid = hc_residual(output);
+        auto * mid = sweep_producer(graph, hc_residual(output));
         if (!mid || std::string(mid->name) != "hc_combine" + suffix) {
-            fail("unexpected target attention residual");
+            fail(("unexpected target attention residual at layer " + std::to_string(layer) +
+                    ": " + (mid ? mid->name : "missing")).c_str());
         }
-        auto * input = hc_residual(mid);
-        if (input != previous) {
-            if (!input || input->op != GGML_OP_ADD || input->src[0] != previous ||
-                    !ggml_graph_get_tensor(graph, ("ple_gate" + suffix).c_str())) {
-                fail("unexpected target PLE input");
+        auto * input = sweep_producer(graph, hc_residual(mid));
+        const bool has_ple = ggml_graph_get_tensor(graph, ("ple_gate" + suffix).c_str()) != nullptr;
+        if (has_ple) {
+            if (!input || input->op != GGML_OP_ADD || sweep_producer(graph, input->src[0]) != previous) {
+                fail(("unexpected target PLE input at layer " + std::to_string(layer) +
+                        ": " + (input ? input->name : "missing") + ", expected residual " + previous->name).c_str());
             }
             add("post-ple" + suffix, input, true);
+        } else if (input != previous) {
+            fail(("unexpected target residual at layer " + std::to_string(layer) +
+                    ": " + (input ? input->name : "missing") + ", expected " + previous->name).c_str());
         }
         auto * attention = ggml_graph_get_tensor(graph, ("linear_attn_out" + suffix).c_str());
         if (!attention) {
@@ -202,7 +232,7 @@ void add_sweep_points(probe & scan, ggml_cgraph * graph, int64_t rows) {
             ++nodes;
         }
         if (nodes == end) {
-            fail("target sweep points are missing or out of graph order");
+            fail(("target sweep point is missing or out of graph order: " + point.name).c_str());
         }
         ++nodes;
     }
