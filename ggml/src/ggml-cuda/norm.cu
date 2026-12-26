@@ -712,10 +712,12 @@ static bool rms_norm_f32_dispatch(
             && ggml_cuda_is_aligned(add_t, 4*sizeof(T_add));
     }
 
-    if constexpr (std::is_same_v<T, float> && !do_add) {
+    // The row kernel writes only F32 output. A requested Q8_1 scratch
+    // conversion must use the dispatch below that also writes the packed rows.
+    if constexpr (std::is_same_v<T, float> && !do_add && std::is_void_v<T_convert>) {
         if (vec && ggml_nrows(x_t) >= 4096 && rms_norm_rows_shape(x_t, mul_t, dst)) {
             rms_norm_rows_launch<do_multiply, do_scale, false>(x_t, mul_t, nullptr, dst, eps, scale_out, stream);
-            return;
+            return true;
         }
     }
 
