@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common-reduce.cuh"
 #include "common.cuh"
 
 template <int width = WARP_SIZE, bool only_lane0_is_used = false>

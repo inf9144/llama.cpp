@@ -2,7 +2,10 @@
 #include "gdn-reduce.cuh"
 #include "gated-delta-net-mma.cuh"
 #include "gated_delta_net_chunked.cuh"
-#include "ggml-cuda/common.cuh"
+#include "ggml-cuda/common-context.cuh"
+#include "ggml-cuda/common-launch.cuh"
+#include "ggml-cuda/common-reduce.cuh"
+#include "ggml-cuda/common-fastdiv.cuh"
 
 #include <cstdint>
 

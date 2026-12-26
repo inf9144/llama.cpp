@@ -2113,9 +2113,13 @@ static void test_dflash_reservation(llama_model * model, llama_model * measure_m
     cp.n_batch = cp.n_ubatch = 1024;
     cp.n_ctx = 4096;
     cp.attention_type = LLAMA_ATTENTION_TYPE_NON_CAUSAL;
+    // Compare the independent reservation plans; sharing would make both contexts use the larger pool.
+    const auto share_env = common_get_env("LLAMA_SHARE_COMPUTE_BUFFERS");
+    common_set_env("LLAMA_SHARE_COMPUTE_BUFFERS", "0");
     llama_context_ptr compact(llama_init_from_model(model, cp));
     llama_context_ptr reference(llama_init_from_model(model, cp));
     llama_context_ptr measured(llama_init_from_model(measure_model, cp));
+    common_set_env("LLAMA_SHARE_COMPUTE_BUFFERS", share_env);
     GGML_ASSERT(compact && reference && measured);
     const auto compute_bytes = [](llama_context * ctx) {
         size_t total = 0;
@@ -2273,25 +2277,37 @@ static int test_dflash_device_inputs(size_t seed, float stdev, const char * back
             llama_set_embeddings_nextn(ctx, true, false);
             ctx->sched_reserve();
         }
-        const auto device_reserve = device->memory_breakdown();
+        // The parent and draft may share their allocation. Query the actual pool sizes, which are
+        // reported only by the parent in memory_breakdown(). Finish the target reservation first.
+        tgt->sched_reserve();
+        const auto compute_sizes = [&]() {
+            std::map<ggml_backend_buffer_type_t, size_t> sizes;
+            const auto sched = device->get_sched();
+            for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+                auto backend = ggml_backend_sched_get_backend(sched, i);
+                sizes[ggml_backend_sched_get_buffer_type(sched, backend)] += ggml_backend_sched_get_buffer_size(sched, backend);
+            }
+            return sizes;
+        };
+        const auto device_reserve = compute_sizes();
         auto previous_compute = device_reserve;
         const auto check_reserve = [&](const char * phase, int count, int offset) {
             if (n_seqs != 1) {
                 return;
             }
-            for (const auto & entry : device->memory_breakdown()) {
+            for (const auto & entry : compute_sizes()) {
                 const auto initial = device_reserve.find(entry.first);
                 const auto previous = previous_compute.find(entry.first);
-                if (initial == device_reserve.end() || entry.second.compute > initial->second.compute) {
+                if (initial == device_reserve.end() || entry.second > initial->second) {
                     reserve_ok = false;
-                    if (previous == previous_compute.end() || entry.second.compute > previous->second.compute) {
+                    if (previous == previous_compute.end() || entry.second > previous->second) {
                         fprintf(stderr, "DFlash2 reserve growth: backend=%s KV=%s phase=%s tokens=%d offset=%d buft=%s initial=%zu previous=%zu current=%zu bytes\n",
                                 ggml_backend_dev_name(dev), ggml_type_name(kv), phase, count, offset,
-                                ggml_backend_buft_name(entry.first), initial == device_reserve.end() ? 0 : initial->second.compute,
-                                previous == previous_compute.end() ? 0 : previous->second.compute, entry.second.compute);
+                                ggml_backend_buft_name(entry.first), initial == device_reserve.end() ? 0 : initial->second,
+                                previous == previous_compute.end() ? 0 : previous->second, entry.second);
                     }
                 }
-                previous_compute[entry.first].compute = entry.second.compute;
+                previous_compute[entry.first] = entry.second;
             }
         };
         int pos = 0;

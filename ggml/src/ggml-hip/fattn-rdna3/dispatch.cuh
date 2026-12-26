@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../ggml-cuda/common-context.cuh"
 #include "../../ggml-cuda/common.cuh"
 
 namespace ggml::hip_rdna3_fattn {

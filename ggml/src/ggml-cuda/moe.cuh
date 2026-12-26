@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common-context.cuh"
 #include "common.cuh"
 #include "../ggml-moe.h"
 

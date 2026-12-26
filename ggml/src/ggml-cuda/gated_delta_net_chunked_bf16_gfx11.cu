@@ -1,5 +1,6 @@
 #if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
 
+#include "common-fastdiv.cuh"
 #include "gated_delta_net_chunked.cuh"
 #include "gated_delta_net.cuh"
 

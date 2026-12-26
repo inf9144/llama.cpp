@@ -1,3 +1,4 @@
+#include "common-fastdiv.cuh"
 #include "gated_delta_net_chunked.cuh"
 #include "gated_delta_net.cuh"
 #include "ggml-cuda/common.cuh"

@@ -1,5 +1,11 @@
 #pragma once
 
+#include "../../ggml-cuda/common-context.cuh"
+#include "../../ggml-cuda/common-fastdiv.cuh"
+#include "../../ggml-cuda/common-reduce.cuh"
+#include "../../ggml-cuda/common-math.cuh"
+#include "../../ggml-cuda/common-launch.cuh"
+#include "../../ggml-cuda/common-arch.cuh"
 #include "../../ggml-cuda/common.cuh"
 #include "../../ggml-cuda/convert.cuh"
 #include "../../ggml-cuda/vecdotq.cuh"

@@ -1,6 +1,7 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
 
 // Scale multiply for the k-quant and i-quant mmvq dot products. The operands are small (|dp4a sums| < 2^19,
 // scales/mins <= 6 bits), so the 24-bit multiply is exact. On AMD it is full rate, where the 32-bit

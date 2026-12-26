@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common-reduce.cuh"
+#include "common-launch.cuh"
 #include "common.cuh"
 #include "vecdotq.cuh"
 

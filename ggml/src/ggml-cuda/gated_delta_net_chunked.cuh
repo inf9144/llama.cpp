@@ -1,4 +1,6 @@
 #pragma once
+#include "common-context.cuh"
+#include "common-launch.cuh"
 #include "common.cuh"
 
 // A rejected synchronous launch leaves the inputs unchanged; callers may use the sequential kernel.
