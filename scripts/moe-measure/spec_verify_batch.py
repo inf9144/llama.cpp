@@ -90,41 +90,58 @@ def selected_features(log, chunks, layers, scope, mask):
                 rows=counts)
 
 
-def boundary_summary(log, prompt_tokens, mode):
+def boundary_summary(log, prompt_tokens, mode, *, sweep=False):
     markers = list(re.finditer(r'^spec target boundary: batch=(\d+) tokens=([1-9]\d*)$', log, re.M))
     counts = [int(marker[2]) for marker in markers]
     if ([int(marker[1]) for marker in markers] != list(range(len(markers))) or sum(counts) != prompt_tokens or
             f'spec target boundary: completed {len(markers)} batches for {prompt_tokens} tokens\n' not in log):
         raise ValueError('The target boundary trace did not cover the original prefill')
+    names = BOUNDARY_TENSORS
+    result = dict(batch_tokens=counts)
+    if sweep:
+        plans = re.findall(r'^spec target sweep: points (.+)$', log, re.M)
+        if len(plans) != len(markers) or len(set(plans)) != 1:
+            raise ValueError('The target sweep did not cover the same blocks in each prompt batch')
+        names = tuple(plans[0].split())
+        expected = ['hc_init']
+        for layer in range(47):
+            if f'post-ple-{layer}' in names:
+                expected.append(f'post-ple-{layer}')
+            expected.extend(f'{stage}-{layer}' for stage in ('attention', 'post-attn', 'ffn', 'l_last'))
+        if list(names) != expected:
+            raise ValueError('The target sweep did not expose all 47 layers in graph order')
+        result['points'] = names
     if mode == 'record':
-        return dict(batch_tokens=counts)
+        return result
 
     details = []
     for i, marker in enumerate(markers):
         end = markers[i + 1].start() if i + 1 < len(markers) else len(log)
         rows = re.findall(r'^spec first layer tensor: (\S+) (\d+) (\d+) (\S+) (\S+) (\S+) ([01])$',
                           log[marker.end():end], re.M)
-        if sorted(row[0] for row in rows) != sorted(BOUNDARY_TENSORS):
+        if sorted(row[0] for row in rows) != sorted(names):
             raise ValueError(f'Target boundary batch {i} has incomplete tensor comparisons')
         stats = {}
         for name, count, changed, error, norm, peak, restored_flag in rows:
             restored = restored_flag == '1'
-            if restored != (mode == 'replay' and name == BOUNDARY_TENSORS[0]):
+            restore_point = (name == 'hc_init' or name.startswith(('post-ple-', 'post-attn-', 'l_last-'))) if sweep else name == BOUNDARY_TENSORS[0]
+            if restored != (mode == 'replay' and restore_point):
                 raise ValueError(f'Target boundary replay did not use the requested layer in batch {i}')
             stats[name] = dict(elements=int(count), changed=int(changed), squared_error=float(error),
                                squared_norm=float(norm), max_abs=float(peak), restored_after_measurement=restored)
         details.append(stats)
     summaries = {}
-    for name in BOUNDARY_TENSORS:
+    for name in names:
         data = [batch[name] for batch in details]
         norm = sum(d['squared_norm'] for d in data)
         summaries[name] = dict(relative_l2=math.sqrt(sum(d['squared_error'] for d in data) / norm) if norm else None,
                                max_abs=max(d['max_abs'] for d in data))
-    return dict(batch_tokens=counts, batch_tensors=details, tensors=summaries)
+    result.update(batch_tensors=details, tensors=summaries)
+    return result
 
 
-def capture_target_boundary(scratch, run, validate, libraries, native, selected, report):
-    report['target_boundary'] = results = {}
+def capture_target_boundary(scratch, run, validate, libraries, native, selected, report, *, sweep=False):
+    report['target_sweep' if sweep else 'target_boundary'] = results = {}
     prompt_tokens = report['runs']['native-baseline']['timings']['prompt_n']
     count = report['runs']['native-baseline']['usage']['completion_tokens']
     tape = scratch / 'boundary'
@@ -134,9 +151,12 @@ def capture_target_boundary(scratch, run, validate, libraries, native, selected,
              ('target-boundary-replay', 'candidate', 'replay'))
     for label, case, mode in cases:
         with step(report, label):
-            trace, log = run(label, case, libraries[case], LLAMA_SPEC_BOUNDARY_TAPE=str(tape),
-                             LLAMA_SPEC_BOUNDARY_MODE=mode, LLAMA_SPEC_BOUNDARY_PROMPT_TOKENS=str(prompt_tokens))
-            entry = results[label] = boundary_summary(log, prompt_tokens, mode)
+            options = dict(LLAMA_SPEC_BOUNDARY_TAPE=str(tape), LLAMA_SPEC_BOUNDARY_MODE=mode,
+                           LLAMA_SPEC_BOUNDARY_PROMPT_TOKENS=str(prompt_tokens))
+            if sweep:
+                options['LLAMA_SPEC_BOUNDARY_SWEEP'] = '1'
+            trace, log = run(label, case, libraries[case], **options)
+            entry = results[label] = boundary_summary(log, prompt_tokens, mode, sweep=sweep)
             out_count = report['runs'][label]['usage']['completion_tokens']
             entry['first_different_output_token'] = verify.diag.first_difference(native['baseline']['tokens'][:count],
                                                                                  trace['tokens'][:out_count])
@@ -144,18 +164,29 @@ def capture_target_boundary(scratch, run, validate, libraries, native, selected,
             if mode != 'replay':
                 validate(label, case, native, trace, selected['round'])
             if mode != 'record':
-                if entry['batch_tokens'] != results['target-boundary-reference']['batch_tokens']:
+                reference = results['target-boundary-reference']
+                if entry['batch_tokens'] != reference['batch_tokens'] or entry.get('points') != reference.get('points'):
                     raise ValueError('Candidate target batches differ from the reference prefill')
-                errors = ', '.join(f'{name}={d["relative_l2"]:.3%}' for name, d in entry['tensors'].items()
-                                   if d['relative_l2'] is not None)
+                metrics = {name: d['relative_l2'] for name, d in entry['tensors'].items() if d['relative_l2'] is not None}
+                if sweep and mode == 'replay':
+                    for prefix in ('post-ple-', 'attention-', 'post-attn-', 'ffn-', 'l_last-'):
+                        largest = sorted((name for name in metrics if name.startswith(prefix)),
+                                         key=metrics.get, reverse=True)[:5]
+                        runner.say(f'{label}: ' + ', '.join(f'{name}={metrics[name]:.3%}' for name in largest))
+                    displayed = ['hc_init', 'l_last-0', 'l_last-29', 'l_last-46']
+                elif sweep:
+                    displayed = [f'l_last-{layer}' for layer in (0, 6, 16, 26, 29, 30, 36, 46)]
+                else:
+                    displayed = list(metrics)
+                errors = ', '.join(f'{name}={metrics[name]:.3%}' for name in displayed if name in metrics)
                 row = entry['decision']
                 decision_info = f'q delta={row["q_delta"]:.6g}, p delta={row["p_delta"]}' if row['comparable'] else row['reason']
                 runner.say(f'{label}: relative L2 {errors}. {decision_info}')
-        if mode == 'record' and report['steps'][label] != 'complete':
+        if mode == 'record' and (label not in results or (not sweep and report['steps'][label] != 'complete')):
             return
 
 
-def collect(out, source, original, request, env, report, *, previous=None, boundary=False):
+def collect(out, source, original, request, env, report, *, previous=None, boundary=False, sweep=False):
     builds = original['builds']
     expected = original['pairs']['short'][0]
     launches = {case: (source / f'launch-{case}.fish').read_text() for case in verify.CASES}
@@ -165,8 +196,11 @@ def collect(out, source, original, request, env, report, *, previous=None, bound
     def run(label, case, library, **options):
         folder = out / label
         folder.mkdir()
+        timeouts = dict(startup_timeout=120)
+        if sweep:
+            timeouts['request_timeout'] = 600
         result, path = verify.trace_request(folder, launches[case], library, dict(env, **options),
-                                            builds[case], request, label, startup_timeout=120)
+                                            builds[case], request, label, **timeouts)
         report['runs'][label] = result
         trace = verify.load_trace(path, result['timings']['draft_n'])
         if len(trace['tokens']) < result['usage']['completion_tokens']:
@@ -224,7 +258,7 @@ def collect(out, source, original, request, env, report, *, previous=None, bound
                 report['native_decision'] = verify.compare_draft_row(native['baseline'], native['candidate'],
                                                                      rounds, selected['position'])
                 if boundary:
-                    capture_target_boundary(scratch, run, validate, libraries, native, selected, report)
+                    capture_target_boundary(scratch, run, validate, libraries, native, selected, report, sweep=sweep)
                 else:
                     capture_replays(out, scratch, run, validate, libraries, native, selected, report,
                                     isolate=previous is not None)
@@ -372,6 +406,8 @@ def main():
                         help='Reuse a previous batch and replay prompt, verify and layer subsets')
     inputs.add_argument('--probe-target-boundary', type=Path, metavar='BATCH_RUN',
                         help='Reuse a previous batch and replay the target residual entering layer 30')
+    inputs.add_argument('--probe-target-sweep', type=Path, metavar='BATCH_RUN',
+                        help='Measure each attention, PLE and FFN block with the reference residual as input')
     parser.add_argument('--request', type=Path, default=Path('moe-first-request.json'))
     args = parser.parse_args()
     out = ROOT / 'results' / f'moe-spec-batch-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}'
@@ -379,7 +415,7 @@ def main():
     report = dict(complete=False, builds={}, runs={}, controls={}, replays={}, steps={}, errors={})
     try:
         previous = None
-        batch_run = args.isolate_features or args.probe_target_boundary
+        batch_run = args.isolate_features or args.probe_target_boundary or args.probe_target_sweep
         if batch_run:
             folder = (ROOT / batch_run.expanduser()).resolve()
             prior = json.loads((folder / 'report.json').read_text())
@@ -407,13 +443,16 @@ def main():
         if runner.port_open():
             raise ValueError('Port 8080 is occupied')
         env = rocm_env(Path(original['sdk']))
-        if args.probe_target_boundary:
+        if args.probe_target_sweep:
+            description = 'Drei Läufe für alle 47 Target-Layer bis zum letzten DFlash2-Feature. Die nativen Traces werden wiederverwendet.'
+        elif args.probe_target_boundary:
             description = 'Drei kurze Läufe für den Eingang von Layer 30. Die nativen Traces werden wiederverwendet.'
         else:
             description = 'Bis zu sieben kurze Läufe. Die nativen Traces werden wiederverwendet.' if previous else 'Bis zu acht kurze Läufe.'
         runner.say(f'{description} Builds {original["builds"]}')
         collect(out, source, original, request, env, report, previous=previous,
-                boundary=args.probe_target_boundary is not None)
+                boundary=args.probe_target_boundary is not None or args.probe_target_sweep is not None,
+                sweep=args.probe_target_sweep is not None)
         report['complete'] = not report['errors']
     except (Exception, KeyboardInterrupt) as exc:
         report['errors']['batch'] = f'{type(exc).__name__}: {exc}'

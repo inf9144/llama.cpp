@@ -23,7 +23,7 @@ namespace {
 }
 
 struct point {
-    const char * name;
+    std::string name;
     ggml_tensor * operand;
     ggml_tensor * storage;
     bool input;
@@ -85,7 +85,7 @@ void observe(probe & scan, point & step) {
     const std::string path = std::string(scan.tape) + "/" + step.name;
     std::unique_ptr<std::FILE, int(*)(std::FILE *)> file(std::fopen(path.c_str(), scan.record ? "wb" : "rb"), &std::fclose);
     if (!file) {
-        fail(step.name);
+        fail(step.name.c_str());
     }
     const auto * a = step.operand;
     const std::array<uint64_t, 13> shape = {
@@ -98,7 +98,7 @@ void observe(probe & scan, point & step) {
     if (scan.record) {
         if (std::fwrite(shape.data(), sizeof(shape[0]), shape.size(), file.get()) != shape.size() ||
                 std::fwrite(data.data(), sizeof(float), count, file.get()) != count) {
-            fail(step.name);
+            fail(step.name.c_str());
         }
         return;
     }
@@ -107,14 +107,14 @@ void observe(probe & scan, point & step) {
     if (std::fread(recorded_shape.data(), sizeof(recorded_shape[0]), recorded_shape.size(), file.get()) != recorded_shape.size() ||
             recorded_shape != shape || std::fread(reference.data(), sizeof(float), count, file.get()) != count ||
             std::fgetc(file.get()) != EOF || std::ferror(file.get())) {
-        fail(step.name);
+        fail(step.name.c_str());
     }
     double difference = 0.0, norm = 0.0, peak = 0.0;
     size_t changed = 0;
     for (size_t i = 0; i < count; ++i) {
         const double x = reference[i], y = data[i];
         if (!std::isfinite(x) || !std::isfinite(y)) {
-            fail(step.name);
+            fail(step.name.c_str());
         }
         const double delta = x - y;
         difference += delta * delta;
@@ -127,7 +127,7 @@ void observe(probe & scan, point & step) {
         ggml_backend_tensor_set(t, reference.data(), 0, ggml_nbytes(t));
     }
     std::fprintf(stderr, "spec first layer tensor: %s %zu %zu %.15g %.15g %.9g %d\n",
-                 step.name, count, changed, difference, norm, peak, int(restored));
+                 step.name.c_str(), count, changed, difference, norm, peak, int(restored));
 }
 
 bool capture(ggml_tensor * t, bool ask, void * context) {
@@ -143,6 +143,74 @@ bool capture(ggml_tensor * t, bool ask, void * context) {
         }
     }
     return selected;
+}
+
+ggml_tensor * hc_residual(ggml_tensor * tensor) {
+    if (!tensor) {
+        fail("missing target hyper-connection output");
+    }
+    if (tensor->op == GGML_OP_DSV4_HC_POST) {
+        return tensor->src[1];
+    }
+    if (tensor->op == GGML_OP_ADD) {
+        return tensor->src[0];
+    }
+    fail("unexpected target hyper-connection operation");
+}
+
+void add_sweep_points(probe & scan, ggml_cgraph * graph, int64_t rows) {
+    auto add = [&](const std::string & name, ggml_tensor * tensor, bool residual) {
+        if (!tensor || !ggml_is_contiguous(tensor) || (residual ? tensor->ne[2] != rows : tensor->ne[1] != rows)) {
+            fail(name.c_str());
+        }
+        add_point(scan, name.c_str(), tensor, residual);
+    };
+    auto * previous = ggml_graph_get_tensor(graph, "hc_init");
+    add("hc_init", previous, true);
+    // The final layer can crop prompt rows. Layer 46 is the last DFlash2 feature tap.
+    for (int layer = 0; layer <= 46; ++layer) {
+        const auto suffix = "-" + std::to_string(layer);
+        auto * output = ggml_graph_get_tensor(graph, ("l_last" + suffix).c_str());
+        auto * mid = hc_residual(output);
+        if (!mid || std::string(mid->name) != "hc_combine" + suffix) {
+            fail("unexpected target attention residual");
+        }
+        auto * input = hc_residual(mid);
+        if (input != previous) {
+            if (!input || input->op != GGML_OP_ADD || input->src[0] != previous ||
+                    !ggml_graph_get_tensor(graph, ("ple_gate" + suffix).c_str())) {
+                fail("unexpected target PLE input");
+            }
+            add("post-ple" + suffix, input, true);
+        }
+        auto * attention = ggml_graph_get_tensor(graph, ("linear_attn_out" + suffix).c_str());
+        if (!attention) {
+            attention = ggml_graph_get_tensor(graph, ("attn_output" + suffix).c_str());
+        }
+        add("attention" + suffix, attention, false);
+        add("post-attn" + suffix, mid, true);
+        add("ffn" + suffix, ggml_graph_get_tensor(graph, ("ffn_out" + suffix).c_str()), false);
+        add("l_last" + suffix, output, true);
+        previous = output;
+    }
+
+    // A restore must happen before the following block can consume that tensor.
+    auto ** nodes = ggml_graph_nodes(graph);
+    const auto * end = nodes + ggml_graph_n_nodes(graph);
+    for (const auto & point : scan.points) {
+        while (nodes != end && *nodes != point.storage) {
+            ++nodes;
+        }
+        if (nodes == end) {
+            fail("target sweep points are missing or out of graph order");
+        }
+        ++nodes;
+    }
+    std::fputs("spec target sweep: points", stderr);
+    for (const auto & point : scan.points) {
+        std::fprintf(stderr, " %s", point.name.c_str());
+    }
+    std::fputc('\n', stderr);
 }
 
 ggml_status compute_boundary(decltype(&ggml_backend_sched_graph_compute_async) compute,
@@ -184,16 +252,19 @@ ggml_status compute_boundary(decltype(&ggml_backend_sched_graph_compute_async) c
             fail("cannot create the target boundary snapshot");
         }
     }
-    probe scan = {folder.c_str(), record, replay, {}};
-    for (const char * name : names) {
-        auto * tensor = ggml_graph_get_tensor(graph, name);
-        if (!tensor || !ggml_is_contiguous(tensor) || tensor->ne[2] != rows) {
-            fail(name);
-        }
-        add_point(scan, name, tensor, tensor == cut);
-    }
-
     std::fprintf(stderr, "spec target boundary: batch=%d tokens=%lld\n", batch, (long long) rows);
+    probe scan = {folder.c_str(), record, replay, {}};
+    if (std::getenv("LLAMA_SPEC_BOUNDARY_SWEEP")) {
+        add_sweep_points(scan, graph, rows);
+    } else {
+        for (const char * name : names) {
+            auto * tensor = ggml_graph_get_tensor(graph, name);
+            if (!tensor || !ggml_is_contiguous(tensor) || tensor->ne[2] != rows) {
+                fail(name);
+            }
+            add_point(scan, name, tensor, tensor == cut);
+        }
+    }
     ggml_backend_sched_set_eval_callback(sched, capture, &scan);
     const auto status = compute(sched, graph);
     ggml_backend_sched_set_eval_callback(sched, nullptr, nullptr);

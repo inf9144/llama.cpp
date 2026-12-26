@@ -42,7 +42,7 @@ def trace_launcher(source, folder, library, trace):
     return launch
 
 
-def trace_request(folder, source, preload, env, build, request, label, *, startup_timeout=900):
+def trace_request(folder, source, preload, env, build, request, label, *, startup_timeout=900, request_timeout=180):
     trace = folder / 'verify.jsonl'
     launch = trace_launcher(source, folder, preload, trace)
     session = folder / 'server'
@@ -51,7 +51,7 @@ def trace_request(folder, source, preload, env, build, request, label, *, startu
         props = json.loads((session / 'props.json').read_text())
         runner.require_runtime_build(props, build)
         trace.touch()
-        result = runner.send_request(request, session / 'workload', 180)
+        result = runner.send_request(request, session / 'workload', request_timeout)
     return result, trace
 
 
