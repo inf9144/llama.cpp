@@ -35,7 +35,7 @@ static __global__ void reference_moe(const void * weights, const block_q8_1 * in
     const void * gate = shared ? fusion.shared_gate : fusion.gate;
     if (shared) {
         weights = fusion.shared_up;
-        dst = fusion.shared_dst;
+        dst = static_cast<float *>(fusion.shared_dst);
     }
     const auto * y = input + t*input_token + (rank%channels)*input_channel;
     float sum[2] = {}, g[2] = {};

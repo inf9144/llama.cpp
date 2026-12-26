@@ -116,8 +116,8 @@ static void run(ggml_backend_t backend, ggml_backend_t cpu, int k, int m, bool b
         const int shared_bytes = MMF_THIN_NWARPS*16*(WARP_SIZE + 4)*sizeof(nv_bfloat162);
         mul_mat_f<nv_bfloat162, MMF_ROWS_PER_BLOCK, tokens, MMF_THIN_NWARPS, false>
             <<<dim3(m/MMF_ROWS_PER_BLOCK), dim3(WARP_SIZE, MMF_THIN_NWARPS), shared_bytes, stream>>>(
-                (const nv_bfloat162 *) weights->data, (const float *) input->data, nullptr, reference,
-                k/2, tokens, 1, k/2, k/2, m, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0);
+                (const nv_bfloat162 *) weights->data, (const float *) input->data, reference,
+                k/2, k/2, k/2, m, 1, 0, 0, 0, 1, 0, 0, 0);
         if (silu) {
             reference_scale<<<(n + 255)/256, 256, 0, stream>>>(reference, n, bias);
             reference_silu<<<(n + 255)/256, 256, 0, stream>>>(reference, n);

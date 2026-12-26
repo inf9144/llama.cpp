@@ -209,7 +209,7 @@ static __global__ void mul_mat_vec_q_moe_grouped(
         }
         weights = fusion.shared_up;
         gate = fusion.shared_gate;
-        dst = fusion.shared_dst;
+        dst = static_cast<float *>(fusion.shared_dst);
         output_token = fusion.shared_stride_col_dst;
         output_channel = 0;
     } else {
