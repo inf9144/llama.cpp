@@ -330,7 +330,7 @@ static bool test_responses_reasoning_parser_integration() {
 
     // 4. Generation stopped by the token limit: no false continuation
     {
-        auto r = run_generation("Thinking was interrupted.\n\n", STOP_TYPE_LIMIT, false);
+        auto r = run_generation("Thinking was interrupted.\n\n", STOP_TYPE_LIMIT_TOKEN, false);
         if (!end_turn_true(r.response, r.events)) {
             std::cerr << "Integration: reasoning-only LIMIT set end_turn=false\n";
             return false;
@@ -955,7 +955,7 @@ int main() {
     }
 
     auto hit_limit = make_response_result("");
-    hit_limit.stop = STOP_TYPE_LIMIT;
+    hit_limit.stop = STOP_TYPE_LIMIT_TOKEN;
     hit_limit.oaicompat_msg.reasoning_content = "Thinking was interrupted.";
     if (!check_end_turn(hit_limit, false, "reasoning-only limit")) {
         return 1;
