@@ -2,6 +2,7 @@
 """Compare the already-built merge runtimes across prompts, seeds and a restored long context."""
 
 import argparse
+from contextlib import contextmanager, nullcontext
 import datetime
 import hashlib
 import json
@@ -10,6 +11,8 @@ from pathlib import Path
 import re
 import shlex
 import tempfile
+import threading
+import time
 
 import completion_diagnose as diag
 from rocm_build import ROOT, rocm_env
@@ -104,6 +107,45 @@ def attach_rounds(log, results):
     return False
 
 
+@contextmanager
+def observe_system(path):
+    """Sample inexpensive Linux counters while the HTTP request is running."""
+    paths = [Path("/proc/stat"), Path("/proc/vmstat"), Path("/proc/loadavg")]
+    paths.extend(Path("/proc/pressure") / name for name in ("cpu", "io", "memory"))
+    paths.extend(Path("/sys/class/drm").glob("card[0-9]*/device/gpu_busy_percent"))
+    paths.extend(Path("/sys/class/drm").glob("card[0-9]*/device/mem_busy_percent"))
+    stop = threading.Event()
+    start = time.monotonic()
+
+    def sample():
+        with path.open("w") as log:
+            while not stop.is_set():
+                values = {}
+                for counter in paths:
+                    try:
+                        value = counter.read_text().strip()
+                    except OSError:
+                        continue
+                    if counter == Path("/proc/stat"):
+                        value = "\n".join(line for line in value.splitlines() if
+                                          line.startswith(("cpu ", "ctxt ", "procs_running ", "procs_blocked ")))
+                    if counter == Path("/proc/vmstat"):
+                        value = "\n".join(line for line in value.splitlines() if
+                                          line.startswith(("pgmajfault ", "pswpin ", "pswpout ", "pgscan_direct", "pgsteal_direct")))
+                    values[str(counter)] = value
+                log.write(json.dumps(dict(elapsed_s=time.monotonic()-start, counters=values)) + "\n")
+                log.flush()
+                stop.wait(1.0)
+
+    thread = threading.Thread(target=sample, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=2.0)
+
+
 def aggregate(results):
     tokens = sum(r["usage"]["completion_tokens"] for r in results)
     decode_ms = sum(r["timings"]["predicted_ms"] for r in results)
@@ -159,7 +201,10 @@ def main():
     parser.add_argument("--pairs", type=int, default=2)
     parser.add_argument("--repeat-prefix", type=int, default=36)
     parser.add_argument("--min-context", type=int, default=98304)
-    parser.add_argument("--short-only", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--short-only", action="store_true")
+    modes.add_argument("--confirm-architecture", action="store_true",
+                       help="Repeat the short DFlash sequence, then repeat the architecture request twice")
     parser.add_argument("--request-timeout", type=int, default=1800)
     args = parser.parse_args()
     if args.pairs < 2 or args.pairs % 2 or min(args.repeat_prefix, args.min_context, args.request_timeout) < 1:
@@ -182,13 +227,17 @@ def main():
     short.update(extra)
     long = prepare_request(ROOT / args.request.expanduser(), args.repeat_prefix, 256)
     cases = {"short-dflash": short, "short-target-only": {"original": dict(original, temperature=0.0)}}
-    if not args.short_only:
+    if args.confirm_architecture:
+        # Keep the initial request order and expert-cache history from the acceptance test.
+        short.update({f"architecture-repeat-{i}": dict(short["architecture"]) for i in (1, 2)})
+        cases = {"short-dflash": short}
+    elif not args.short_only:
         cases["long-restored"] = {"original": long}
     out = ROOT / "results" / f"upstream-acceptance-ab-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}"
     out.mkdir(parents=True)
     report = dict(complete=False, source_run=str(source), builds=builds, revisions=old["revisions"],
                   sdk=old["sdk"], cache_mib=old["cache_mib"], pairs={}, summary={},
-                  quality={}, warmups={}, reviews=[], request_sha256={
+                  quality={}, warmups={}, reviews=[], confirm_architecture=args.confirm_architecture, request_sha256={
                       case: {name: hashlib.sha256(encode(req)).hexdigest() for name, req in reqs.items()}
                       for case, reqs in cases.items()})
     timeout = args.request_timeout
@@ -204,7 +253,10 @@ def main():
                 measured, sequence = {}, []
 
                 def send(name, request, min_cached=0, *, measurement=True):
-                    result = runner.send_request(encode(request), folder / name, timeout, min_cached_tokens=min_cached)
+                    observer = (observe_system(folder / f"{name}-system.jsonl")
+                                if args.confirm_architecture and name.startswith("architecture") else nullcontext())
+                    with observer:
+                        result = runner.send_request(encode(request), folder / name, timeout, min_cached_tokens=min_cached)
                     t = result["timings"]
                     if measurement and (result["usage"]["completion_tokens"] <= 0 or t["predicted_ms"] <= 0 or
                             t["prompt_ms"] <= 0 or not math.isfinite(t["predicted_ms"])):
