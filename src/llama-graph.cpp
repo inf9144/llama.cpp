@@ -1888,6 +1888,11 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         res->set_params(params);
+
+        // the MoE cache banks in the compute buffer must be the first tensors of the graph
+        if (moe_cache) {
+            moe_cache->build_borrow(*this, params.gtype != LLM_GRAPH_TYPE_ENCODER);
+        }
     }
 
 void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
@@ -2055,6 +2060,15 @@ llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
     return result;
 }
 
+void llm_graph_context::set_prec_mm_id(ggml_tensor * res, const ggml_tensor * w) const {
+    if (w->type == GGML_TYPE_NVFP4) {
+        ggml_prec_set_acc(res, GGML_PREC_BF16);
+    }
+
+    // after the NVFP4 default, so that the policy can request a higher precision
+    prec_policy.apply(res, w);
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w,   // ggml_tensor * as
           ggml_tensor * cur, // ggml_tensor * b
@@ -2067,16 +2081,15 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots && cached ? moe_cache->mul_mat(ctx0, w, cur_mm, ids, slots) : nullptr;
+    const bool uses_cache = res != nullptr;
     if (!res) {
         res = ggml_mul_mat_id_ext(ctx0, w, cur_mm, slots && !cached ? slots : ids, w_s, x_s);
     }
 
-    if (w->type == GGML_TYPE_NVFP4) {
-        ggml_prec_set_acc(res, GGML_PREC_BF16);
+    set_prec_mm_id(res, w);
+    if (uses_cache) {
+        moe_cache->set_matmul_backend(*this, res, w);
     }
-
-    // after the NVFP4 default, so that the policy can request a higher precision
-    prec_policy.apply(res, w);
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);

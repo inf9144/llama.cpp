@@ -19,7 +19,7 @@ from rollback_ab import SLOT, encode, launcher, prepare_request
 
 runner = diag.runner
 BASELINE = "8879c9d56f6118b8d8933948925e040efbfa166e"
-UPSTREAM = "2613ce99748cd87b35b0048d032bdb2523d08540"
+UPSTREAM = "e51bee5e59562076b0e8b56f59946db652b30740"
 VARIANTS = ("baseline", "candidate")
 
 
@@ -86,6 +86,14 @@ def check_kernels(directory, revision, env, jobs, out, report, start_at=None):
         ("test-llama-archs", ["--test-dflash-device-inputs", "-b", "ROCm0", "-s", "42"], "dflash-device-inputs-ROCm0"),
         ("test-llama-archs", ["--test-dflash-device-inputs", "-b", "ROCm1", "-s", "42"], "dflash-device-inputs-ROCm1"),
     ])
+    tests.extend(
+        (name, options, f"{label}-{device}")
+        for device in ("ROCm0", "ROCm1")
+        for name, options, label in [
+            ("test-moe-cache-ops", ["--backend", device], "moe-cache-ops"),
+            ("test-backend-ops", ["test", "-b", device, "-o", "GATED_DELTA_NET,SSM_CONV", "-p", "bf16"], "bf16-gdn-ssm"),
+        ]
+    )
     if start_at is not None:
         first = next((i for i, (_, _, label) in enumerate(tests) if label == start_at), None)
         if first is None:

@@ -1927,6 +1927,21 @@ The runner uses the tested 15600/10800 MiB cache budget for both builds. It meas
 
 The handoff keeps the timings, draft counts, actual responses and runtime logs. The report marks changes in the generated work and flags a throughput loss above 10% in both pairs. Inspect the responses and draft acceptance before approving the merge.
 
+### Upstream compute-buffer borrowing
+
+Upstream can keep additional experts in the unused part of the compute buffer
+between small decoder graphs. This depends on the larger prefill graph having
+room for full host-expert copies. The fork's streaming prefill instead uses
+persistent banks and bounded staging, also sharing compute buffers between the
+target and draft contexts. Borrowing is enabled for compatible non-streaming
+contexts. A context with streaming groups retains the existing bank layout and
+target/draft buffer sharing. For a borrowed group, lookups use the current graph's
+banks and invalidate their residency when a graph or scheduler can overwrite them.
+
+The merge check includes the upstream MoE cache borrowing test and BF16 GDN/SSM
+operator tests on both discrete ROCm devices. The F32 RDNA3 chunked GDN path
+continues to handle the original model and keeps its sequential rollback tail.
+
 ### DFlash2 diagnostic batch
 
 Run with a completed short A/B directory and its saved runtime builds. Port 8080 must be free.

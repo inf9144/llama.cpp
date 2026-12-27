@@ -230,6 +230,8 @@ struct llama_context {
 
     llama_memory_breakdown memory_breakdown() const;
 
+    llama_test_moe_cache_borrow_info moe_cache_borrow_info(ggml_backend_dev_t dev) const;
+
     //
     // training
     //
@@ -346,6 +348,9 @@ private:
     ggml_cgraph * graph_reserve_worst_case(const llama_memory_context_i * mctx, bool split_only = false);
 
     ggml_cgraph * graph_reserve_dflash(const llama_memory_context_i * mctx, bool split_only, size_t * sizes);
+
+    // reserve a small ubatch graph on a new scheduler, returns the compute buffer size it needs on each device that can lend it to the MoE cache
+    std::vector<std::pair<ggml_backend_t, size_t>> moe_cache_borrow_reserve(const llama_memory_context_i * mctx);
 
     // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_new_child
     llama_context * sched_shared_parent() const;
