@@ -2220,7 +2220,9 @@ static int test_dflash_device_inputs(size_t seed, float stdev, const char * back
     gguf_set_val_u32(draft_meta.get(), "dflash.selector_rank", 8);
     gguf_set_val_u32(draft_meta.get(), "dflash.selector_top_k", 2);
     gguf_set_val_u32(draft_meta.get(), "tokenizer.ggml.mask_token_id", 127);
-    if (!legacy_mrope) {
+    if (legacy_mrope) {
+        gguf_remove_key(draft_meta.get(), "dflash.rope.dimension_sections");
+    } else {
         const uint32_t sections[] = { 64, 0, 0, 0 };
         gguf_set_arr_data(draft_meta.get(), "dflash.rope.dimension_sections", GGUF_TYPE_UINT32, sections, 4);
     }
@@ -2245,6 +2247,16 @@ static int test_dflash_device_inputs(size_t seed, float stdev, const char * back
     measure_mp.no_alloc = true;
     llama_model_ptr measure_draft(llama_model_init_from_user(draft_meta.get(), set_tensor_data, &data, measure_mp));
     GGML_ASSERT(measure_draft);
+    if (legacy_mrope) {
+        // Virtual models synthesize optional tensors too. Legacy DFlash GGUFs
+        // that are automatically converted to M-RoPE have no RoPE factors.
+        for (auto * model : { draft.get(), measure_draft.get() }) {
+            GGML_ASSERT(model->hparams.rope_type == LLAMA_ROPE_TYPE_NEOX);
+            for (auto & layer : model->layers) {
+                layer.rope_freqs = nullptr;
+            }
+        }
+    }
     const int width = llama_model_n_embd(target.get());
 
     bool reserve_ok = true;
