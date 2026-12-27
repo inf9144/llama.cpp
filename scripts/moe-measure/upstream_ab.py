@@ -19,7 +19,7 @@ from rollback_ab import SLOT, encode, launcher, prepare_request
 
 runner = diag.runner
 BASELINE = "8879c9d56f6118b8d8933948925e040efbfa166e"
-UPSTREAM = "e51bee5e59562076b0e8b56f59946db652b30740"
+UPSTREAM = "c4b6890f8ae6051f1e6be32637de1319fc58fb61"
 VARIANTS = ("baseline", "candidate")
 
 
@@ -82,6 +82,9 @@ def check_kernels(directory, revision, env, jobs, out, report, start_at=None):
         ("test-llama-archs", ["--test-moe-cache-prefill", "-s", "42"], "moe-cache-prefill"),
         ("test-llama-archs", ["--test-qsa-sparse", "-s", "42"], "qsa-sparse"),
         ("test-qwen38-codex-template", [], "qwen38-codex-template"),
+        ("test-prompt-cache-ssd", [], "prompt-cache-ssd"),
+        ("test-server-component", ["server_prompt_cache_disk"], "prompt-cache-disk"),
+        ("test-llama-archs", ["-a", "inkling2_loop", "-s", "42"], "looped-expert-cache"),
         ("test-alloc", [], "alloc-shared-buffers"),
         ("test-llama-archs", ["--test-dflash-device-inputs", "-b", "ROCm0", "-s", "42"], "dflash-device-inputs-ROCm0"),
         ("test-llama-archs", ["--test-dflash-device-inputs", "-b", "ROCm1", "-s", "42"], "dflash-device-inputs-ROCm1"),
@@ -110,8 +113,10 @@ def check_kernels(directory, revision, env, jobs, out, report, start_at=None):
         logfile = out / f"{label}.log"
         report[label] = "started"
         runner.say(f"GPU/Kompatibilitätstest {label}: {logfile}")
+        # The benchmark targets the two gfx11 cards, not the integrated GPU.
+        test_env = dict(env, HIP_VISIBLE_DEVICES="0,1") if label == "looped-expert-cache" else env
         with logfile.open("w") as log:
-            subprocess.run([str(build / "bin" / name), *options], cwd=source, env=env,
+            subprocess.run([str(build / "bin" / name), *options], cwd=source, env=test_env,
                            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600)
         report[label] = "passed"
         runner.say(f"{label}: OK")

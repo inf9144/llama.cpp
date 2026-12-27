@@ -138,6 +138,7 @@ struct llama_context {
     const std::vector<int32_t> & get_layer_input_device_rows() const;
     int decode_device_inputs(const llama_batch_ext & batch);
     void set_embeddings_layer_inp_dev(bool value);
+    bool set_embeddings_layer_inp_attn(bool value);
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;

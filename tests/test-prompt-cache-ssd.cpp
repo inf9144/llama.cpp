@@ -17,6 +17,12 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 static int n_pass = 0;
 static int n_fail = 0;
 
@@ -26,7 +32,12 @@ static int n_fail = 0;
 } while (0)
 
 static std::string make_temp_dir() {
-    const std::string dir = "/tmp/llama-ssd-test-" + std::to_string(getpid());
+#ifdef _WIN32
+    const auto pid = _getpid();
+#else
+    const auto pid = getpid();
+#endif
+    const std::string dir = (std::filesystem::temp_directory_path() / ("llama-ssd-test-" + std::to_string(pid))).string();
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
     return dir;

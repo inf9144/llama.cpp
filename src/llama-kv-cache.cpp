@@ -2575,6 +2575,13 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
     const uint32_t stream_header = n_stream | (hparams.dflash_rope_legacy_neox ? KV_STATE_DFLASH_EXT : 0);
     io.write(&stream_header, sizeof(stream_header));
 
+    if (io.layout_only()) {
+        io.write(&n_swa, sizeof(n_swa));
+        io.write(&swa_type, sizeof(swa_type));
+        state_write_data(io, { 0, {} });
+        return;
+    }
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         cell_ranges_t cr { s, {} };
 

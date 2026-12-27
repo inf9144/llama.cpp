@@ -675,6 +675,9 @@ struct common_params {
     std::string cache_ssd_dir = "";      // SSD prompt cache directory, empty = disabled
     bool    cache_ssd_streaming = false; // stream SSD state transfers through a bounded host buffer
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+    std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
+    int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
+    int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
 
     // llama-connect params
     bool        server_connect      = false;
@@ -1019,8 +1022,9 @@ enum common_decision_type {
     COMMON_DECISION_TYPE_UNKNOWN, // a decision model of a type that is not supported
 };
 
-// lfm3-d1: max questions packed in one prompt
-#define COMMON_DECISION_LFM3_D1_SET_SIZE 16
+// lfm3-d1: max questions packed in one prompt, and max positions their answers are read at
+#define COMMON_DECISION_LFM3_D1_SET_SIZE    16
+#define COMMON_DECISION_LFM3_D1_MAX_OUTPUTS 256
 
 common_decision_type common_get_decision_type(const struct llama_model * model);
 
