@@ -2557,6 +2557,11 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
     return gf;
 }
 
+// Legacy DFlash GGUFs now use temporal-only M-RoPE when paired with an M-RoPE target.
+// Mark their extended metadata explicitly: old snapshots contain only pos and seq IDs.
+// Other architectures and native M-RoPE drafts retain their existing state layout.
+static constexpr uint32_t KV_STATE_DFLASH_EXT = uint32_t{1} << 31;
+
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -2567,7 +2572,8 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         return;
     }
 
-    io.write(&n_stream, sizeof(n_stream));
+    const uint32_t stream_header = n_stream | (hparams.dflash_rope_legacy_neox ? KV_STATE_DFLASH_EXT : 0);
+    io.write(&stream_header, sizeof(stream_header));
 
     for (uint32_t s = 0; s < n_stream; ++s) {
         cell_ranges_t cr { s, {} };
@@ -2661,6 +2667,11 @@ const slot_info_vec_t *   sinfos_in) {
 
     uint32_t n_stream_cur;
     io.read(&n_stream_cur, sizeof(n_stream_cur));
+    bool read_ext = has_cell_ext();
+    if (hparams.dflash_rope_legacy_neox) {
+        read_ext = (n_stream_cur & KV_STATE_DFLASH_EXT) != 0;
+        n_stream_cur &= ~KV_STATE_DFLASH_EXT;
+    }
     if (n_stream_cur != n_stream) {
         io.fail_invalid_data();
         throw std::runtime_error("n_stream mismatch");
@@ -2690,7 +2701,7 @@ const slot_info_vec_t *   sinfos_in) {
         slot_info sinfo;
 
         bool res = true;
-        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+        res = res && state_read_meta(io, strm, cell_count, read_ext, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
 
         try {
             res = res && state_read_data(io, strm, cell_count, sinfo);
@@ -2843,7 +2854,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
-bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in) {
+bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, bool read_ext, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in) {
     auto & cells = v_cells[strm];
     auto & head  = v_heads[strm];
 
@@ -2881,8 +2892,14 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             }
 
             if (has_cell_ext()) {
+                // Old DFlash cached temporal positions only. Its degenerate M-RoPE
+                // uses the same temporal rotation, and injected features have no token id.
                 llama_kv_cell_ext ext;
-                io.read(&ext, sizeof(ext));
+                if (read_ext) {
+                    io.read(&ext, sizeof(ext));
+                } else {
+                    ext.x = ext.y = pos;
+                }
 
                 if (hparams.n_pos_per_embd() > 1) {
                     ubatch.pos[i + ubatch.n_tokens]   = ext.y;
@@ -2988,7 +3005,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
             if (has_cell_ext()) {
                 llama_kv_cell_ext ext;
-                io.read(&ext, sizeof(ext));
+                if (read_ext) {
+                    io.read(&ext, sizeof(ext));
+                } else {
+                    ext.x = ext.y = pos;
+                }
                 cells.ext_set(i, ext);
             }
 

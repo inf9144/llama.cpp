@@ -2207,7 +2207,7 @@ static void test_dflash_reservation(llama_model * model, llama_model * measure_m
 
 // Exercise device staging/gathers on the CPU backend as a numerical oracle. This
 // deliberately calls the internal staging method: automatic CPU use stays off.
-static int test_dflash_device_inputs(size_t seed, float stdev, const char * backend_name, int n_seqs) {
+static int test_dflash_device_inputs(size_t seed, float stdev, const char * backend_name, int n_seqs, bool legacy_mrope = false) {
     auto target_meta = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, 0, 4096);
     auto draft_meta = get_gguf_ctx(LLM_ARCH_DFLASH, false, 0, 4096);
     // Five feature streams keep the target small while exercising F1 concatenation.
@@ -2220,8 +2220,10 @@ static int test_dflash_device_inputs(size_t seed, float stdev, const char * back
     gguf_set_val_u32(draft_meta.get(), "dflash.selector_rank", 8);
     gguf_set_val_u32(draft_meta.get(), "dflash.selector_top_k", 2);
     gguf_set_val_u32(draft_meta.get(), "tokenizer.ggml.mask_token_id", 127);
-    const uint32_t sections[] = { 64, 0, 0, 0 };
-    gguf_set_arr_data(draft_meta.get(), "dflash.rope.dimension_sections", GGUF_TYPE_UINT32, sections, 4);
+    if (!legacy_mrope) {
+        const uint32_t sections[] = { 64, 0, 0, 0 };
+        gguf_set_arr_data(draft_meta.get(), "dflash.rope.dimension_sections", GGUF_TYPE_UINT32, sections, 4);
+    }
     const bool swa[] = { true, true };
     gguf_set_arr_data(draft_meta.get(), "dflash.attention.sliding_window_pattern", GGUF_TYPE_BOOL, swa, 2);
     auto mp = llama_model_default_params();
@@ -2269,6 +2271,8 @@ static int test_dflash_device_inputs(size_t seed, float stdev, const char * back
         llama_context_ptr host(llama_init_from_model(draft.get(), cp));
         llama_context_ptr device(llama_init_from_model(draft.get(), cp));
         GGML_ASSERT(host && device);
+        GGML_ASSERT(draft->hparams.rope_type == LLAMA_ROPE_TYPE_MROPE);
+        GGML_ASSERT(draft->hparams.dflash_rope_legacy_neox == legacy_mrope);
         const char * reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
         const bool native_inputs = gpu && (strcmp(reg, "ROCm") == 0 || strcmp(reg, "CUDA") == 0);
         GGML_ASSERT(llama_dflash_init_device_inputs(device.get(), tgt.get()) == native_inputs);
@@ -2360,6 +2364,24 @@ static int test_dflash_device_inputs(size_t seed, float stdev, const char * back
                 GGML_ASSERT(llama_state_seq_get_data(host.get(), a.data(), bytes, seq) == bytes);
                 GGML_ASSERT(llama_state_seq_get_data(device.get(), b.data(), bytes, seq) == bytes);
                 GGML_ASSERT(a == b);
+                if (legacy_mrope) {
+                    // Produce the pre-merge NeoX state layout from the same cached K/V.
+                    // Only the serialization is changed here, not the computed tensors.
+                    auto & hp = draft->hparams;
+                    hp.rope_type = LLAMA_ROPE_TYPE_NEOX;
+                    hp.dflash_rope_legacy_neox = false;
+                    std::vector<uint8_t> legacy(llama_state_seq_get_size(host.get(), seq));
+                    const size_t written = llama_state_seq_get_data(host.get(), legacy.data(), legacy.size(), seq);
+                    hp.rope_type = LLAMA_ROPE_TYPE_MROPE;
+                    hp.dflash_rope_legacy_neox = true;
+                    GGML_ASSERT(written == legacy.size() && legacy.size() < a.size());
+                    GGML_ASSERT(llama_state_seq_set_data(host.get(), legacy.data(), legacy.size(), seq) == legacy.size());
+                    GGML_ASSERT(llama_state_seq_set_data(device.get(), b.data(), b.size(), seq) == b.size());
+                    // The reconstructed metadata and quantized K/V must match the new snapshot exactly.
+                    std::vector<uint8_t> restored(bytes);
+                    GGML_ASSERT(llama_state_seq_get_data(host.get(), restored.data(), restored.size(), seq) == bytes);
+                    GGML_ASSERT(restored == a);
+                }
             }
             check_reserve("state-readback", count*n_seqs, 0);
             // Alternate row-index injections and noise token batches of the same width.
@@ -2391,6 +2413,9 @@ static int test_dflash_device_inputs(size_t seed, float stdev, const char * back
         GGML_ASSERT(llama_dflash_inject_device(device.get(), invalid.get()) == -1);
         GGML_ASSERT(!device->get_cparams().dflash_device_inputs);
         printf("DFlash2 device/host inputs: numerical checks passed, KV=%s n_seqs=%d\n", ggml_type_name(kv), n_seqs);
+        if (legacy_mrope) {
+            printf("DFlash2 state: legacy NeoX and tagged M-RoPE restore passed, KV=%s\n", ggml_type_name(kv));
+        }
     }
     if (!reserve_ok) {
         fprintf(stderr, "DFlash2 reserve check failed: compute buffers grew beyond their initial reservation\n");
@@ -4293,7 +4318,10 @@ int main(int argc, char ** argv) {
             if (test_dflash_device_inputs(seed, stdev, target_backend, 1) != 0) {
                 return 1;
             }
-            return test_dflash_device_inputs(seed, stdev, target_backend, 2);
+            if (test_dflash_device_inputs(seed, stdev, target_backend, 2) != 0) {
+                return 1;
+            }
+            return test_dflash_device_inputs(seed, stdev, target_backend, 1, true);
         }
         if (dflash_selector) {
             return test_dflash_selector(seed, stdev, target_backend);

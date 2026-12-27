@@ -542,6 +542,7 @@ llama_context::llama_context(
         auto & hparams_mut = const_cast<llama_model &>(model).hparams;
         hparams_mut.rope_sections = { (int) hparams.n_rot_full / 2, 0, 0, 0 };
         hparams_mut.rope_type     = llama_model_rope_type(&model);
+        hparams_mut.dflash_rope_legacy_neox = true;
         GGML_ASSERT(hparams.rope_type == LLAMA_ROPE_TYPE_MROPE);
         balloc = std::make_unique<llama_batch_allocr>(hparams.n_pos_per_embd(), llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT);
     }

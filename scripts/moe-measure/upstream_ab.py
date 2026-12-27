@@ -206,6 +206,16 @@ def main():
                         runner.say(f"{folder.name}/{phase}: Prefill {runner.rate(r, 'prefill')} t/s, "
                                    f"Decode {runner.rate(r, 'decode')} t/s, "
                                    f"Cache {t.get('cache_n', 0)}, Draft {t.get('draft_n_accepted')}/{t.get('draft_n')}")
+                    if case == "long":
+                        # Token reuse alone does not prove that the DFlash checkpoint and live KV
+                        # state survived the cross-version restore.
+                        trace = (folder / "instrumented/trace.log").read_text(errors="replace")
+                        restored_draft = ("restored the draft state" in trace and
+                                          "does not match the draft context - dropped" not in trace)
+                        results["restored"]["draft_state_restored"] = restored_draft
+                        runner.say(f"{folder.name}: Draft-State {'restauriert' if restored_draft else 'FEHLT'}")
+                        if not restored_draft:
+                            report["review"].append(f"{folder.name}: Draft-State nicht vollständig restauriert")
                     if measure and variant not in report["answer_check"]:
                         passed = check_answer(folder / "answer-check", args.request_timeout)
                         report["answer_check"][variant] = passed
