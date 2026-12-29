@@ -412,6 +412,10 @@ extern "C" {
         const size_t * moe_cache_split; // per-device cache sizes in bytes in model device order, size: llama_max_devices(); overrides moe_cache_size, NULL = split moe_cache_size like the layers [EXPERIMENTAL]
         float moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
 
+        // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
+        // Linux and macOS only [EXPERIMENTAL]
+        const char * kv_offload_dir;
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution

@@ -20,7 +20,7 @@ from rollback_ab import SLOT, encode, launcher, prepare_request
 
 runner = diag.runner
 BASELINE = "2f51f0e92e11302293d388d3813923589f99de4d"
-UPSTREAM = "eb5ae105050a31583e95c668c851550d3dea066e"
+UPSTREAM = "cc69a1f76b9990880a6cd7e06e0390260d1f74ab"
 VARIANTS = ("baseline", "candidate")
 
 
@@ -98,6 +98,7 @@ def check_kernels(directory, revision, env, jobs, out, report, start_at=None):
         for name, options, label in [
             ("test-moe-cache-ops", ["--backend", device], "moe-cache-ops"),
             ("test-backend-ops", ["test", "-b", device, "-o", "GATED_DELTA_NET,SSM_CONV", "-p", "bf16"], "bf16-gdn-ssm"),
+            ("test-backend-ops", ["test", "-b", device, "-o", "MUL_MAT_VERIFY_GLU"], "mmvq-verify-glu"),
         ]
     )
     if start_at is not None:
