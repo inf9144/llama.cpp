@@ -17,13 +17,6 @@ static __device__ __forceinline__ int ggml_cuda_mul_small(const int a, const int
 
 #include <cstdint>
 
-// sign-flips the 4 grid bytes selected by one nibble (shift 0 or 4) of the unpacked ksigns
-// all iq2/iq3 grid bytes are in [1, 127], so the negation (g ^ 0xFF) + 1 never carries into the next byte
-static __device__ __forceinline__ int apply_ksigns(const uint32_t grid, const uint32_t signs, const int shift) {
-    const uint32_t lsb = (((signs >> shift) & 0x0F) * 0x00204081) & 0x01010101;
-    return (grid ^ lsb*0xFF) + lsb;
-}
-
 // VDR = vec dot ratio, how many contiguous integers each thread processes when the vec dot kernel is called
 // MMVQ = mul_mat_vec_q
 

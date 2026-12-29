@@ -103,6 +103,13 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     return s * 0x01010101;
 }
 
+// sign-flips the 4 grid bytes selected by one nibble (shift 0 or 4) of the unpacked ksigns
+// all iq2/iq3 grid bytes are in [1, 127], so the negation (g ^ 0xFF) + 1 never carries into the next byte
+static __device__ __forceinline__ int apply_ksigns(const uint32_t grid, const uint32_t signs, const int shift) {
+    const uint32_t lsb = (((signs >> shift) & 0x0F) * 0x00204081) & 0x01010101;
+    return (grid ^ lsb*0xFF) + lsb;
+}
+
 static __device__ __forceinline__ int ggml_cuda_tq1_0_pack_digits4(const int dlo, const int dhi) {
 #if defined(GGML_USE_HIP)
     return ggml_hip_perm(dhi, dlo, 0x07030501);
