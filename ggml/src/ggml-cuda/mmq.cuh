@@ -147,6 +147,10 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
 static constexpr __device__ ggml_cuda_mmq_load_tiles_t ggml_cuda_mmq_get_load_tiles() {
     static_assert(!has_fusion || ggml_cuda_mmq_fusion_supported(type), "no fused loader for this type");
+    if constexpr ((type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S) &&
+                  ggml_cuda_mmq_get_sram_layout(type, J, fallback, prec_src1) == GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K) {
+        return ggml_cuda_mmq_load_tiles_iq2_exact<type, J, fallback>;
+    }
     switch (type) {
         case GGML_TYPE_Q1_0:    return ggml_cuda_mmq_load_tiles_q1_0<type, J, fallback>;
         case GGML_TYPE_Q2_0:    return ggml_cuda_mmq_load_tiles_q2_0<type, J, fallback>;

@@ -1078,6 +1078,66 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
+// Keep each native 16-element scale in the Q3_K SRAM layout. Combining two
+// differently scaled IQ2 sub-blocks into one Q8_0 block rounds the weights,
+// making the MMQ MoE verify result differ from single-token MMVQ decode.
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq2_exact(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    GGML_UNUSED(x_gate);
+    static_assert(type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S, "unsupported IQ2 type");
+    using block_t = std::conditional_t<type == GGML_TYPE_IQ2_S, block_iq2_s, block_iq2_xs>;
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+    constexpr int qr = type == GGML_TYPE_IQ2_S ? QR2_S : QR2_XS;
+    constexpr int threads_per_row = (MMQ_ITER_K / (4 * qr)) / 2;
+    constexpr int nrows = warp_size / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+
+    int   * x_qs = (int   *) x_tile;
+    float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps*nrows) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+        const block_t * bxi = (const block_t *) x + kbx0 + i*stride;
+
+        if constexpr (type == GGML_TYPE_IQ2_S) {
+            const uint32_t qs = get_int_b2(bxi->qs, kqsx);
+            const int qh = bxi->qh[kqsx];
+            const uint32_t signs = get_int_b2(bxi->qs, QK_K/32 + kqsx);
+#pragma unroll
+            for (int l = 0; l < qr; ++l) {
+                const uint2 grid = ((const uint2 *) iq2s_grid)[((qs >> (8*l)) & 0xFF) | ((qh << (8 - 2*l)) & 0x300)];
+                x_qs[i*sram_stride + 8*kqsx + 2*l + 0] = apply_ksigns(grid.x, signs, 8*l + 0);
+                x_qs[i*sram_stride + 8*kqsx + 2*l + 1] = apply_ksigns(grid.y, signs, 8*l + 4);
+            }
+        } else {
+            const int2 packed = make_int2(get_int_b2(bxi->qs, 2*kqsx), get_int_b2(bxi->qs, 2*kqsx + 1));
+            const uint16_t * qs = (const uint16_t *) &packed;
+#pragma unroll
+            for (int l = 0; l < qr; ++l) {
+                const uint2 grid = ((const uint2 *) iq2xs_grid)[qs[l] & 0x1FF];
+                const uint32_t signs = unpack_ksigns(qs[l] >> 9);
+                x_qs[i*sram_stride + 8*kqsx + 2*l + 0] = apply_ksigns(grid.x, signs, 0);
+                x_qs[i*sram_stride + 8*kqsx + 2*l + 1] = apply_ksigns(grid.y, signs, 4);
+            }
+        }
+
+        const int ls = bxi->scales[kqsx];
+        const float d = bxi->d;
+        const int pad_off = staggered ? (i/8)%4 : 0;
+        x_df[i*sram_stride + 2*kqsx + 0 + pad_off] = ((ls & 0x0F)*d + d/2)/4;
+        x_df[i*sram_stride + 2*kqsx + 1 + pad_off] = ((ls >> 4)*d + d/2)/4;
+    }
+}
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq2_xs(
         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     GGML_UNUSED(x_gate);
