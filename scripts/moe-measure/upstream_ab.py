@@ -18,8 +18,8 @@ from rocm_build import ROOT, SDK, build_lock, build_targets, rocm_env
 from rollback_ab import SLOT, encode, launcher, prepare_request
 
 runner = diag.runner
-BASELINE = "8879c9d56f6118b8d8933948925e040efbfa166e"
-UPSTREAM = "c4b6890f8ae6051f1e6be32637de1319fc58fb61"
+BASELINE = "2f51f0e92e11302293d388d3813923589f99de4d"
+UPSTREAM = "28c8a81a98cf68ddd47af5d12aa1aacdd1ca6d34"
 VARIANTS = ("baseline", "candidate")
 
 
@@ -82,6 +82,7 @@ def check_kernels(directory, revision, env, jobs, out, report, start_at=None):
         ("test-llama-archs", ["--test-moe-cache-prefill", "-s", "42"], "moe-cache-prefill"),
         ("test-llama-archs", ["--test-qsa-sparse", "-s", "42"], "qsa-sparse"),
         ("test-qwen38-codex-template", [], "qwen38-codex-template"),
+        ("test-arg-parser", [], "arg-parser"),
         ("test-prompt-cache-ssd", [], "prompt-cache-ssd"),
         ("test-server-component", ["server_prompt_cache_disk"], "prompt-cache-disk"),
         ("test-llama-archs", ["-a", "inkling2_loop", "-s", "42"], "looped-expert-cache"),
@@ -125,7 +126,7 @@ def check_kernels(directory, revision, env, jobs, out, report, start_at=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rocm", type=Path, default=SDK)
-    parser.add_argument("--build-dir", type=Path, default=ROOT / "build-rocm-upstream-ab-20261226")
+    parser.add_argument("--build-dir", type=Path, default=ROOT / "build-rocm-upstream-ab-20261229")
     parser.add_argument("--jobs", type=int, default=28)
     parser.add_argument("--pairs", type=int, default=2, help="Gerade Anzahl A/B-Paare pro Fall")
     parser.add_argument("--case", choices=("both", "short", "long"), default="both")

@@ -2280,6 +2280,13 @@ llm_graph_qkv llm_graph_context::build_qkv(
 }
 
 
+static ggml_tensor * build_relu_clamp(ggml_context * ctx, ggml_tensor * x, float limit) {
+    if (limit > 0) {
+        x = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f/limit)), limit);
+    }
+    return ggml_relu(ctx, x);
+}
+
 ggml_tensor * llm_graph_context::build_ffn(
          ggml_tensor * cur,
          ggml_tensor * up,
@@ -2393,7 +2400,7 @@ ggml_tensor * llm_graph_context::build_ffn(
             } break;
         case LLM_FFN_RELU_SQR:
             {
-                cur = ggml_relu(ctx0, cur);
+                cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                 cb(cur, "ffn_relu", il);
 
                 cur = ggml_sqr(ctx0, cur);
@@ -2571,7 +2578,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // leave probs unbiased as it's later used to get expert weights
     ggml_tensor * selection_probs = probs;
     if (exp_probs_b != nullptr) {
-        selection_probs = ggml_add(ctx0, probs, exp_probs_b);
+        selection_probs = ggml_add(ctx0, hparams.router_bias_on_logits ? logits : probs, exp_probs_b);
         cb(selection_probs, "ffn_moe_probs_biased", il);
     }
 
@@ -2825,7 +2832,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     // TODO: add support for gated squared relu
                     GGML_ABORT("fatal error: gated squared relu not implemented");
                 } else {
-                    cur = ggml_relu(ctx0, cur);
+                    cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                     cur = ggml_sqr(ctx0, cur);
                     cb(cur, "ffn_moe_relu_sqr", il);
                 } break;
@@ -2982,6 +2989,9 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         }
     }
 
+    // false if the token path has matmuls, which may run on another backend
+    bool tok_no_mm = true;
+
     // helper for extracting token embeddings with lora and padding
     // TODO: when lora is active, this is likely going to cause issues similar to https://github.com/ggml-org/llama.cpp/pull/30160
     //       need to add lora tests and refactor the logic to make the lora GET_ROWS go at the front of the graph
@@ -2989,6 +2999,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         // a Hadamard-latent table stores rotated rows: restore the primal basis, h = s * (H z)
         if (hdmd) {
             if (const auto it = hdmd->inv.find(tok_embd); it != hdmd->inv.end()) {
+                tok_no_mm = false;
                 cur = llama_mul_mat_hadamard(ctx0, cur, it->second.rot);
                 if (it->second.signs) {
                     cur = ggml_mul(ctx0, cur, it->second.signs);
@@ -3002,6 +3013,8 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
             if (lw == nullptr) {
                 continue;
             }
+
+            tok_no_mm = false;
 
             const float adapter_scale = lora.second;
             const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
@@ -3045,7 +3058,28 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 
         // note: set_rows writes into its destination, so it gets a copy of the input
         ggml_tensor * embd_mixed = build_tok(embd2, inp->mixed_tokens);
-        inps[2] = ggml_set_rows(ctx0, ggml_dup(ctx0, inp->mixed_embd), embd_mixed, inp->mixed_slots);
+        ggml_tensor * embd_dup   = ggml_dup(ctx0, inp->mixed_embd);
+        inps[2] = ggml_set_rows(ctx0, embd_dup, embd_mixed, inp->mixed_slots);
+
+        // find the backend that runs the GET_ROWS, same rule as the scheduler
+        // note: is_host is not enough, device buffers can be host buffers too (ex: hexagon)
+        ggml_backend_t backend_tok = nullptr;
+        if (tok_embd->buffer) {
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(tok_embd->buffer);
+            for (int i = 0; i < ggml_backend_sched_get_n_backends(sched) && !backend_tok; ++i) {
+                ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+                if (ggml_backend_supports_buft(backend, buft) && ggml_backend_supports_op(backend, embd2)) {
+                    backend_tok = backend;
+                }
+            }
+        }
+
+        // if the token path runs on CPU, keep the mixed path there too
+        // otherwise the splits change with the selected path and the graph is reallocated
+        if (tok_no_mm && backend_cpu && backend_tok == backend_cpu) {
+            ggml_backend_sched_set_tensor_backend(sched, embd_dup, backend_cpu);
+            ggml_backend_sched_set_tensor_backend(sched, inps[2], backend_cpu);
+        }
 
         assert(ggml_are_same_shape (inps[0], inps[2]));
         assert(ggml_are_same_stride(inps[0], inps[2]));
@@ -3624,7 +3658,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * sinks,
         ggml_tensor * v_mla, // TODO: remove
             float     kq_scale,
-            int       il) const {
+            int       il,
+        ggml_tensor * mask) const {
     GGML_ASSERT(v_mla == nullptr);
 
     if (inp->self_k_rot[il]) {
@@ -3669,7 +3704,7 @@ ggml_tensor * llm_graph_context::build_attn(
         v = mctx_cur->get_v(ctx0, il);
     }
 
-    const auto & kq_mask = inp->self_attn_mask.raw;
+    auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,

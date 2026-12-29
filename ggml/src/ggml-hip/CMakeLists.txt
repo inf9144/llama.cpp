@@ -104,6 +104,7 @@ target_include_directories(ggml-hip PRIVATE "${RDNA3_FATTN_DIR}")
 if (LLAMA_MOE_MEASURE)
     set_property(SOURCE ../ggml-cuda/ggml-cuda.cu moe-cache.cu APPEND PROPERTY COMPILE_DEFINITIONS LLAMA_MOE_MEASURE)
 endif()
+target_compile_options(ggml-hip PRIVATE "-include" "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/device-pass.h")
 
 # TODO: do not use CUDA definitions for HIP
 if (NOT GGML_BACKEND_DL)
