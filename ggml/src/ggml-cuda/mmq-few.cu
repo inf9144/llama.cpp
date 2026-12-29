@@ -1951,7 +1951,8 @@ static int2 mmq_few_hip_ncols_range(const ggml_type type, const int cc) {
             case GGML_TYPE_Q8_0:   return make_int2(2, 16);
             case GGML_TYPE_Q4_K:   return make_int2(3, 16);
             case GGML_TYPE_Q5_K:   return make_int2(2, 16);
-            case GGML_TYPE_Q6_K:   return make_int2(4, 16);
+            // Keep standalone and paired Q6_K MMVQ on the same reduction path for 2-4 columns.
+            case GGML_TYPE_Q6_K:   return make_int2(5, 16);
             case GGML_TYPE_IQ4_NL: return make_int2(5, 16);
             case GGML_TYPE_MXFP4:  return make_int2(6, 16);
             default:               return make_int2(0,  0);
