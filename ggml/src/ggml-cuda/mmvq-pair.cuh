@@ -13,7 +13,7 @@ static __global__ void mul_mat_vec_q6_k_pair(
         float * first_dst, float * second_dst, int k, int first_rows, int second_rows, int input_stride) {
 #if defined(RDNA3_0)
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
-    constexpr int vdr = VDR_Q6_K_Q8_1_MMVQ;
+    constexpr int vdr = 2;
     static_assert(warp_size == 32 && vdr == 2, "Match the RDNA3 Q6_K MMVQ reduction");
     static_assert(ncols >= 2 && ncols <= 4, "Verify projections only");
     const bool use_second = blockIdx.x >= uint32_t(first_rows);

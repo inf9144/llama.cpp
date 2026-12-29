@@ -108,7 +108,7 @@ static __device__ __forceinline__ mmvq_moe_decoded mmvq_moe_decode(const void * 
     } else if constexpr (type == GGML_TYPE_IQ4_NL) {
         const auto * b = (const block_iq4_nl *) weights + block;
 #pragma unroll
-        for (int j = 0; j < VDR_IQ4_NL_Q8_1_MMVQ; ++j) {
+        for (int j = 0; j < 2; ++j) {
             v.qs[j] = get_int_from_table_16(get_int_b2(b->qs, iqs + j), kvalues_iq4nl);
         }
         v.d = __half2float(b->d);
@@ -144,7 +144,7 @@ static __device__ __forceinline__ float mmvq_moe_dot(const mmvq_moe_decoded & v,
     int sum1 = 0;
     if constexpr (type == GGML_TYPE_IQ4_NL) {
 #pragma unroll
-        for (int j = 0; j < VDR_IQ4_NL_Q8_1_MMVQ; ++j) {
+        for (int j = 0; j < 2; ++j) {
             sum = ggml_cuda_dp4a(v.qs[j].x, get_int_b4(y->qs, iqs + j), sum);
             sum = ggml_cuda_dp4a(v.qs[j].y, get_int_b4(y->qs, iqs + j + 4), sum);
         }
@@ -181,7 +181,7 @@ static __device__ __forceinline__ float mmvq_moe_dot(const mmvq_moe_decoded & v,
 
 template <ggml_type type>
 static constexpr __host__ __device__ int mmvq_moe_group_vdr() {
-    return type == GGML_TYPE_Q2_0 ? VDR_Q2_0_Q8_1_MMVQ : type == GGML_TYPE_IQ4_XS ? VDR_IQ4_XS_Q8_1_MMVQ : 2;
+    return type == GGML_TYPE_Q2_0 ? 1 : type == GGML_TYPE_IQ4_XS ? 4 : 2;
 }
 
 template <ggml_type type, bool fused>

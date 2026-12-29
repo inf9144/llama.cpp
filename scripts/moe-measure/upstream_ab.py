@@ -20,7 +20,7 @@ from rollback_ab import SLOT, encode, launcher, prepare_request
 
 runner = diag.runner
 BASELINE = "2f51f0e92e11302293d388d3813923589f99de4d"
-UPSTREAM = "cc69a1f76b9990880a6cd7e06e0390260d1f74ab"
+UPSTREAM = "01d62f13256f522b29bf8e6c3ad4638a2f79395b"
 VARIANTS = ("baseline", "candidate")
 
 
@@ -76,7 +76,7 @@ def check_kernels(directory, revision, env, jobs, out, report, start_at=None):
         raise ValueError(f"{source} muss ein sauberer, separater Worktree ohne aktiven Branch sein.")
     if git(source, "rev-parse", "HEAD") != revision:
         subprocess.run(["git", "-C", str(source), "checkout", "--detach", revision], check=True)
-    gpu_tests = ("test-moe-stream", "test-hip-mmf-thin", "test-hip-mmvq-moe", "test-qsa-select")
+    gpu_tests = ("test-moe-stream", "test-hip-mmf-thin", "test-hip-mmvq-moe", "test-hip-mmvq-pair", "test-qsa-select")
     tests = [(name, ["--backend", device], f"{name}-{device}")
              for device in ("ROCm0", "ROCm1") for name in gpu_tests]
     tests.extend([

@@ -11,12 +11,12 @@
 
 template <ggml_type type>
 static __device__ __forceinline__ float reference_dot(const void * w, const block_q8_1 * y, int b, int q) {
-    if constexpr (type == GGML_TYPE_IQ2_S)   return vec_dot_iq2_s_q8_1(w, y, b, q);
-    if constexpr (type == GGML_TYPE_IQ3_XXS) return vec_dot_iq3_xxs_q8_1(w, y, b, q);
-    if constexpr (type == GGML_TYPE_IQ3_S)   return vec_dot_iq3_s_q8_1(w, y, b, q);
-    if constexpr (type == GGML_TYPE_IQ4_NL)  return vec_dot_iq4_nl_q8_1(w, y, b, q);
-    if constexpr (type == GGML_TYPE_IQ4_XS)  return vec_dot_iq4_xs_q8_1(w, y, b, q);
-    if constexpr (type == GGML_TYPE_Q2_0)    return vec_dot_q2_0_q8_1(w, y, b, q);
+    if constexpr (type == GGML_TYPE_IQ2_S)   return vec_dot_iq2_s_q8_1<2>(w, y, b, q);
+    if constexpr (type == GGML_TYPE_IQ3_XXS) return vec_dot_iq3_xxs_q8_1<2>(w, y, b, q);
+    if constexpr (type == GGML_TYPE_IQ3_S)   return vec_dot_iq3_s_q8_1<2>(w, y, b, q);
+    if constexpr (type == GGML_TYPE_IQ4_NL)  return vec_dot_iq4_nl_q8_1<2>(w, y, b, q);
+    if constexpr (type == GGML_TYPE_IQ4_XS)  return vec_dot_iq4_xs_q8_1<4>(w, y, b, q);
+    if constexpr (type == GGML_TYPE_Q2_0)    return vec_dot_q2_0_q8_1<1>(w, y, b, q);
 }
 
 // Keep the original two-row, one-wave-per-token MoE accumulation as the reference.
@@ -27,7 +27,7 @@ static __global__ void reference_moe(const void * weights, const block_q8_1 * in
         int weight_row, int weight_expert, int input_token, int input_channel) {
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
     constexpr int qi = ggml_cuda_type_traits<type>::qi;
-    constexpr int vdr = type == GGML_TYPE_Q2_0 ? VDR_Q2_0_Q8_1_MMVQ : type == GGML_TYPE_IQ4_XS ? VDR_IQ4_XS_Q8_1_MMVQ : 2;
+    constexpr int vdr = type == GGML_TYPE_Q2_0 ? 1 : type == GGML_TYPE_IQ4_XS ? 4 : 2;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const bool shared = fused && fusion.shared_up && blockIdx.y == uint32_t(used);
     const int t = threadIdx.y, rank = shared ? 0 : blockIdx.y, row = 2*blockIdx.x;
