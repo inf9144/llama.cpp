@@ -1741,42 +1741,6 @@ struct llama_moe_cache::impl {
             in_graph = init_host_part(no_alloc);
         }
 
-        // the state on the device, for the groups that the device can look up: per-expert scales are not in memory that it reads
-        for (size_t ig = 0; ig < groups.size(); ++ig) {
-            group & g = groups[ig];
-            // The HIP cache already handles lookup and admission on its own transfer pipeline.
-            if (!in_graph || !g.host || devices[g.id].prefill || g.n_slots == 0 ||
-                    std::any_of(g.scale_rows.begin(), g.scale_rows.end(), [](const auto & rows) { return rows[0] > 0 || rows[1] > 0; })) {
-                continue;
-            }
-            init_dev((int32_t) ig, no_alloc);
-        }
-
-        for (group & g : groups) {
-            if (g.n_slots == 0) {
-                continue;
-            }
-            const int32_t n_expert = g.ref[0]->ne[2];
-            // Host and device must use the same slot ownership policy for a group.
-            const bool use_lru = n_zero > 0 || g.dev.ok;
-            if (use_lru) {
-                g.lru.init(model.layers.size(), n_expert, g.n_slots);
-            } else {
-                g.policy.init(model.layers.size(), n_expert, g.n_slots);
-            }
-            if (!no_alloc) {
-                for (int32_t il : g.layers) {
-                    auto * slots = (int32_t *) layers[il].slot_map->data;
-                    if (use_lru) {
-                        std::fill(slots, slots + n_expert, g.lru.empty);
-                        g.lru.slot_map[il] = slots;
-                    } else {
-                        g.policy.slot_map[il] = slots;
-                    }
-                }
-            }
-        }
-
         // Alias virtual loop layers to their canonical physical layer's slot maps
         // (also with no_alloc, so --fit measures looped layers as cached)
         for (size_t il = 0; il < layers.size(); ++il) {
@@ -1790,71 +1754,6 @@ struct llama_moe_cache::impl {
                 layers[il].cpu_map       = layers[pil].cpu_map;
             }
         }
-
-        // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
-        for (device & d : devices) {
-            if (d.buf) {
-                ggml_backend_buffer_set_usage(d.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            }
-        }
-        ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-
-        if (!no_alloc) {
-            for (auto & d : devices) {
-                if (!d.prefill || !d.ctx || (!d.stage && !d.device_maps)) continue;
-                auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(d.backend));
-                auto init = (ggml_moe_pipeline_init_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_hip_moe_pipeline_init");
-                if (init) init(d.backend, layers.size(), &impl::resolve, this, &d.pipeline);
-                LLAMA_LOG_INFO("%s: %10s device routing = %s, transfer pipeline = %s\n", __func__,
-                    ggml_backend_name(d.backend), d.pipeline.device_lookup ? "enabled" : "fallback",
-                    d.pipeline.context ? "enabled" : "fallback");
-            }
-        }
-
-        for (size_t id = 0; id < devices.size(); ++id) {
-            const device & d = devices[id];
-            if (d.host_bytes == 0 && !d.scratch_size) {
-                continue;
-            }
-            LLAMA_LOG_INFO("%s: %10s MoE cache size = %8.2f MiB for %.2f MiB of host experts\n", __func__,
-                ggml_backend_buft_name(d.buft), (d.buf_size-d.scratch_size)/1024.0/1024.0, d.host_bytes/1024.0/1024.0);
-            if (d.scratch_size) {
-                LLAMA_LOG_INFO("%s: %10s bounded miss scratch = %.2f MiB (2 x %d experts + guard, shared across banks)\n", __func__,
-                    ggml_backend_buft_name(d.buft), d.scratch_size/1024.0/1024.0, moe_cache_stage_slots);
-            }
-            for (const group & g : groups) {
-                if (g.id == (int32_t) id) {
-                    LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d slots (%.1f%%)\n", __func__,
-                        g.layers.size(), ggml_type_name(g.ref.back()->type), g.n_slots, 100.0*g.n_slots/(g.layers.size()*g.ref[0]->ne[2]));
-                    MOE_MEASURE(if (g.n_slots > 0 && n_zero == 0 && !g.dev.ok) {
-                        llama_moe_measure::record r("policy_group", d.backend);
-                        const auto & prefill = devices[g.prefill_id];
-                        const int64_t min_slots = std::min<int64_t>(g.n_slots,
-                            std::min<int64_t>(g.policy.n_expert, moe_cache_max_batch*n_expert_used));
-                        r.out << ",\"policy_cache\":" << (uintptr_t) this << ",\"cache_group\":" << (&g - groups.data())
-                              << ",\"experts\":" << g.policy.n_expert << ",\"slots\":" << g.n_slots
-                              << ",\"min_slots\":" << min_slots << ",\"allocated_bytes\":" << alloc_size(g, g.n_slots)
-                              << ",\"alignment\":" << ggml_backend_buft_get_alignment(d.buft)
-                              << ",\"owner_link\":" << d.host_link.bandwidth() << ",\"prefill_link\":" << prefill.host_link.bandwidth()
-                              << ",\"prefill_backend\":" << llama_moe_measure::quote(ggml_backend_name(prefill.backend))
-                              << ",\"layers\":[";
-                        for (size_t i = 0; i < g.layers.size(); ++i) r.out << (i ? "," : "") << g.layers[i];
-                        r.out << "],\"bank_bytes\":[";
-                        for (size_t i = 0; i < g.ref.size(); ++i) r.out << (i ? "," : "") << g.ref[i]->nb[2];
-                        r.out << ']';
-                    });
-                }
-            }
-            for (size_t execution = 0; execution < devices.size(); ++execution) {
-                if (std::any_of(groups.begin(), groups.end(), [&](const group & g) {
-                        return g.id == (int32_t) id && g.streaming && g.prefill_id == (int32_t) execution;
-                    })) {
-                    LLAMA_LOG_INFO("%s: %10s prefill execution = %s\n", __func__,
-                        ggml_backend_name(d.backend), ggml_backend_name(devices[execution].backend));
-                }
-            }
-        }
-        MOE_MEASURE(llama_moe_measure::flush());
 
         if (!no_alloc) {
             const auto mappings = model.get_mappings();
@@ -1926,6 +1825,109 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+
+        // the state on the device, for the groups that the device can look up: per-expert scales are not in memory that it reads
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            // The HIP cache already handles lookup and admission on its own transfer pipeline.
+            if (!in_graph || !g.host || devices[g.id].prefill || g.n_slots == 0 ||
+                    std::any_of(g.scale_rows.begin(), g.scale_rows.end(), [](const auto & rows) { return rows[0] > 0 || rows[1] > 0; })) {
+                continue;
+            }
+            init_dev((int32_t) ig, no_alloc);
+        }
+
+        for (group & g : groups) {
+            if (g.n_slots == 0) {
+                continue;
+            }
+            const int32_t n_expert = g.ref[0]->ne[2];
+            // Host and device must use the same slot ownership policy for a group.
+            const bool use_lru = n_zero > 0 || g.dev.ok;
+            if (use_lru) {
+                g.lru.init(model.layers.size(), n_expert, g.n_slots);
+            } else {
+                g.policy.init(model.layers.size(), n_expert, g.n_slots);
+            }
+            if (!no_alloc) {
+                for (int32_t il : g.layers) {
+                    auto * slots = (int32_t *) layers[il].slot_map->data;
+                    if (use_lru) {
+                        std::fill(slots, slots + n_expert, g.lru.empty);
+                        g.lru.slot_map[il] = slots;
+                    } else {
+                        g.policy.slot_map[il] = slots;
+                    }
+                }
+            }
+        }
+
+        // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
+        for (device & d : devices) {
+            if (d.buf) {
+                ggml_backend_buffer_set_usage(d.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            }
+        }
+        ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        if (!no_alloc) {
+            for (auto & d : devices) {
+                if (!d.prefill || !d.ctx || (!d.stage && !d.device_maps)) continue;
+                auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(d.backend));
+                auto init = (ggml_moe_pipeline_init_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_hip_moe_pipeline_init");
+                if (init) init(d.backend, layers.size(), &impl::resolve, this, &d.pipeline);
+                LLAMA_LOG_INFO("%s: %10s device routing = %s, transfer pipeline = %s\n", __func__,
+                    ggml_backend_name(d.backend), d.pipeline.device_lookup ? "enabled" : "fallback",
+                    d.pipeline.context ? "enabled" : "fallback");
+            }
+        }
+
+        for (size_t id = 0; id < devices.size(); ++id) {
+            const device & d = devices[id];
+            if (d.host_bytes == 0 && !d.scratch_size) {
+                continue;
+            }
+            LLAMA_LOG_INFO("%s: %10s MoE cache size = %8.2f MiB for %.2f MiB of host experts\n", __func__,
+                ggml_backend_buft_name(d.buft), (d.buf_size-d.scratch_size)/1024.0/1024.0, d.host_bytes/1024.0/1024.0);
+            if (d.scratch_size) {
+                LLAMA_LOG_INFO("%s: %10s bounded miss scratch = %.2f MiB (2 x %d experts + guard, shared across banks)\n", __func__,
+                    ggml_backend_buft_name(d.buft), d.scratch_size/1024.0/1024.0, moe_cache_stage_slots);
+            }
+            for (const group & g : groups) {
+                if (g.id == (int32_t) id) {
+                    LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d slots (%.1f%%)\n", __func__,
+                        g.layers.size(), ggml_type_name(g.ref.back()->type), g.n_slots, 100.0*g.n_slots/(g.layers.size()*g.ref[0]->ne[2]));
+                    MOE_MEASURE(if (g.n_slots > 0 && n_zero == 0 && !g.dev.ok) {
+                        llama_moe_measure::record r("policy_group", d.backend);
+                        const auto & prefill = devices[g.prefill_id];
+                        const int64_t min_slots = std::min<int64_t>(g.n_slots,
+                            std::min<int64_t>(g.policy.n_expert, moe_cache_max_batch*n_expert_used));
+                        r.out << ",\"policy_cache\":" << (uintptr_t) this << ",\"cache_group\":" << (&g - groups.data())
+                              << ",\"experts\":" << g.policy.n_expert << ",\"slots\":" << g.n_slots
+                              << ",\"min_slots\":" << min_slots << ",\"allocated_bytes\":" << alloc_size(g, g.n_slots)
+                              << ",\"alignment\":" << ggml_backend_buft_get_alignment(d.buft)
+                              << ",\"owner_link\":" << d.host_link.bandwidth() << ",\"prefill_link\":" << prefill.host_link.bandwidth()
+                              << ",\"prefill_backend\":" << llama_moe_measure::quote(ggml_backend_name(prefill.backend))
+                              << ",\"layers\":[";
+                        for (size_t i = 0; i < g.layers.size(); ++i) r.out << (i ? "," : "") << g.layers[i];
+                        r.out << "],\"bank_bytes\":[";
+                        for (size_t i = 0; i < g.ref.size(); ++i) r.out << (i ? "," : "") << g.ref[i]->nb[2];
+                        r.out << ']';
+                    });
+                }
+            }
+            for (size_t execution = 0; execution < devices.size(); ++execution) {
+                if (std::any_of(groups.begin(), groups.end(), [&](const group & g) {
+                        return g.id == (int32_t) id && g.streaming && g.prefill_id == (int32_t) execution;
+                    })) {
+                    LLAMA_LOG_INFO("%s: %10s prefill execution = %s\n", __func__,
+                        ggml_backend_name(d.backend), ggml_backend_name(devices[execution].backend));
+                }
+            }
+        }
+        MOE_MEASURE(llama_moe_measure::flush());
+
+
     }
 
     ggml_backend_t backend(int32_t il, int64_t n_tokens) const {
@@ -2388,7 +2390,8 @@ struct llama_moe_cache::impl {
         }
         for (int32_t il : g.layers) {
             for (ggml_tensor * w : layers[il].experts) {
-                if (ggml_backend_buffer_get_type(w->buffer) != buft_host ||
+                // experts either sit in a pinned host buffer, or in mmap'd memory pinned here at load
+                if ((ggml_backend_buffer_get_type(w->buffer) != buft_host && !pins.has(w)) ||
                         !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, find_binding(w, il)->cached, assign))) {
                     return false;
                 }

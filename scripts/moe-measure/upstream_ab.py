@@ -11,6 +11,7 @@ import statistics
 import subprocess
 import tempfile
 import sys
+import time
 
 import completion_diagnose as diag
 from gdn_ab import build_pair, git
@@ -19,7 +20,7 @@ from rollback_ab import SLOT, encode, launcher, prepare_request
 
 runner = diag.runner
 BASELINE = "2f51f0e92e11302293d388d3813923589f99de4d"
-UPSTREAM = "28c8a81a98cf68ddd47af5d12aa1aacdd1ca6d34"
+UPSTREAM = "eb5ae105050a31583e95c668c851550d3dea066e"
 VARIANTS = ("baseline", "candidate")
 
 
@@ -79,6 +80,7 @@ def check_kernels(directory, revision, env, jobs, out, report, start_at=None):
     tests = [(name, ["--backend", device], f"{name}-{device}")
              for device in ("ROCm0", "ROCm1") for name in gpu_tests]
     tests.extend([
+        ("test-backend-ops", ["--check-groups"], "backend-test-groups"),
         ("test-llama-archs", ["--test-moe-cache-prefill", "-s", "42"], "moe-cache-prefill"),
         ("test-llama-archs", ["--test-qsa-sparse", "-s", "42"], "qsa-sparse"),
         ("test-qwen38-codex-template", [], "qwen38-codex-template"),
@@ -124,6 +126,8 @@ def check_kernels(directory, revision, env, jobs, out, report, start_at=None):
 
 
 def main():
+    started = time.monotonic()
+    started_at = datetime.datetime.now().astimezone().isoformat()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rocm", type=Path, default=SDK)
     parser.add_argument("--build-dir", type=Path, default=ROOT / "build-rocm-upstream-ab-20261229")
@@ -151,13 +155,14 @@ def main():
     if runner.port_open():
         parser.error("Port 8080 muss für den Benchmark frei sein")
 
+    runner.say(f"Benchmark gestartet (bis zu {args.jobs} parallele Build-Jobs)")
     cases = ("short", "long") if args.case == "both" else (args.case,)
     budget = tuple(map(int, args.cache_mib.split(",")))
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     out = ROOT / "results" / f"upstream-ab-{stamp}"
     out.mkdir(parents=True)
     report: dict = dict(complete=False, upstream=UPSTREAM, cache_mib=budget, pairs={}, summary={},
-                        answer_check={}, review=[])
+                        answer_check={}, review=[], started_at=started_at, timing={})
     try:
         source = args.launcher.read_text()
         requests = {}
@@ -174,8 +179,12 @@ def main():
         env = rocm_env(args.rocm)
         directory = args.build_dir.resolve()
         with build_lock(directory):
+            build_started = time.monotonic()
+            runner.say("Server-Builds vorbereiten")
             binaries, builds = build_pair(directory, env, args.jobs, revisions=revisions, reuse_baseline=True,
                                           build_log=out / "build.log")
+            report["timing"]["server_build_s"] = time.monotonic() - build_started
+            runner.say(f"Server-Builds bereit nach {report['timing']['server_build_s']:.1f} s")
             if args.check_merge:
                 report["kernel_checks"] = {}
                 check_kernels(directory, revisions["candidate"], env, args.jobs, out, report["kernel_checks"], args.check_from)
@@ -277,6 +286,7 @@ def main():
     except (Exception, KeyboardInterrupt) as error:
         report["error"] = f"{type(error).__name__} {error}"
         runner.say(report["error"])
+    report["timing"]["primary_run_s"] = time.monotonic() - started
     runner.json_write(out / "report.json", report)
     print(f"Handoff-Archiv {runner.archive_suite(out)}")
     status = 0 if report["complete"] and not report["review"] else 1
@@ -285,6 +295,7 @@ def main():
                                 "--source-run", str(out), "--request", str(args.request), "--pairs", str(args.pairs),
                                 "--request-timeout", str(args.request_timeout), "--short-only", "--repeat-architecture"])
         status = status or extra.returncode
+    runner.say(f"Gesamtlaufzeit: {time.monotonic() - started:.1f} s")
     return status
 
 

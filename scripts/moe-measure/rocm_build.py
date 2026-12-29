@@ -1,9 +1,11 @@
 """Shared ROCm 10.1 configuration for the local benchmark runners."""
 from contextlib import contextmanager
+import datetime
 import fcntl
 import os
 from pathlib import Path
 import subprocess
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 SDK = Path.home() / "opt/rocm-10.1"
@@ -56,18 +58,30 @@ def build_targets(source, build, env, jobs, measure, targets, *, extra=(), log=N
         ]
         if not cache.is_file():
             command.extend(["-G", "Ninja"])
-        print(f"Baue {' '.join(targets)} in {build} mit {sdk} und -j{jobs}", flush=True)
+        def notice(message):
+            line = f"[{datetime.datetime.now():%H:%M:%S}] {message}"
+            print(line, flush=True)
+            if log is not None:
+                with log.open("a", encoding="utf-8") as output:
+                    output.write(line + "\n")
+
+        notice(f"Baue {' '.join(targets)} in {build} mit {sdk} und -j{jobs}")
         compile_command = ["cmake", "--build", str(build), "--target", *targets, f"-j{jobs}"]
-        for args in (command, compile_command):
-            if log is None:
-                subprocess.run(args, cwd=ROOT, env=env, check=True)
-            else:
-                with log.open("a", encoding="utf-8") as output, subprocess.Popen(
-                    args, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, errors="replace",
-                ) as process:
-                    for line in process.stdout:
-                        print(line, end="", flush=True)
-                        output.write(line)
-                    if process.wait():
-                        raise subprocess.CalledProcessError(process.returncode, args)
+        for phase, args in (("CMake-Konfiguration", command), ("Kompilierung", compile_command)):
+            started = time.monotonic()
+            notice(f"{phase} gestartet")
+            try:
+                if log is None:
+                    subprocess.run(args, cwd=ROOT, env=env, check=True)
+                else:
+                    with log.open("a", encoding="utf-8") as output, subprocess.Popen(
+                        args, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, errors="replace",
+                    ) as process:
+                        for line in process.stdout:
+                            print(line, end="", flush=True)
+                            output.write(line)
+                        if process.wait():
+                            raise subprocess.CalledProcessError(process.returncode, args)
+            finally:
+                notice(f"{phase}: {time.monotonic() - started:.1f} s")
