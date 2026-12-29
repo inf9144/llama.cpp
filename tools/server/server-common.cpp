@@ -1721,7 +1721,12 @@ json oaicompat_chat_params_parse(
     if (body.contains("reasoning_effort")) {
         auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
         const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
-        if (reasoning_effort == "none" || reasoning_effort == "off") {
+        if (common_chat_templates_source(opt.tmpls.get()).find(COMMON_CHAT_NEMOCHONK_CODEX) != std::string::npos) {
+            // NemoChonk has no off mode. The template maps client aliases to its native levels.
+            if (!reasoning_effort.empty()) {
+                inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
+            }
+        } else if (reasoning_effort == "none" || reasoning_effort == "off") {
             inputs.enable_thinking = false;
             // Some models use reasoning_effort = none and some throw an exception, so check the model's list of effort levels first
             if (std::find(levels.begin(), levels.end(), reasoning_effort) != levels.end()) {

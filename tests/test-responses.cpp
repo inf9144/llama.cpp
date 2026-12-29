@@ -463,8 +463,9 @@ static bool test_responses_tool_search_streaming_lifecycle() {
     return true;
 }
 
-static bool test_responses_compaction_update() {
-    const std::string template_path = "models/templates/llama-cpp-qwen-based-codex.jinja";
+static bool test_responses_compaction_update(bool nemo = false) {
+    const std::string template_path = nemo ? "models/templates/llama-cpp-nemochonk-based-codex.jinja" :
+        "models/templates/llama-cpp-qwen-based-codex.jinja";
     std::ifstream file(template_path, std::ios::binary);
     if (!file) {
         std::cerr << "failed to open template: " << template_path << "\n";
@@ -633,7 +634,7 @@ static bool test_responses_compaction_update() {
         }
     };
 
-    const std::string reasoning = "Preserve the completed work.\n</think>\n\n";
+    const std::string reasoning = nemo ? "[THINK]Preserve the completed work.[/THINK]" : "Preserve the completed work.\n</think>\n\n";
     const std::string summary = "## Goal\nFix streaming compaction.\n\n- Progress: parser checked.\n- Next: run tests!\n";
     const std::vector<std::string> chunks = {reasoning.substr(0, 30), reasoning.substr(30),
                                            summary.substr(0, 11), summary.substr(11, 27), summary.substr(38)};
@@ -649,7 +650,7 @@ static bool test_responses_compaction_update() {
         const std::string mode = stream ? "streaming " : "non-streaming ";
         ok = invalid(mode + "empty", stream, "") && ok;
         ok = invalid(mode + "whitespace only", stream, " \t\r\n") && ok;
-        ok = invalid(mode + "open reasoning only", stream, "Still thinking.") && ok;
+        ok = invalid(mode + "open reasoning only", stream, nemo ? "[THINK]Still thinking." : "Still thinking.") && ok;
         ok = invalid(mode + "closed reasoning only", stream, reasoning) && ok;
         ok = invalid(mode + "whitespace summary", stream, reasoning + " \t\r\n") && ok;
 
@@ -761,7 +762,7 @@ int main() {
         return 1;
     }
 
-    if (!test_responses_compaction_update()) {
+    if (!test_responses_compaction_update() || !test_responses_compaction_update(true)) {
         return 1;
     }
 

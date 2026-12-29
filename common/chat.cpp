@@ -1702,7 +1702,10 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         return data;
     }
 
-    if (params.add_generation_prompt && inputs.prompt_hints && params.tools.is_array() && !params.tools.empty()) {
+    const bool nemochonk_compaction = src.find(COMMON_CHAT_NEMOCHONK_CODEX) != std::string::npos &&
+        params.extra_context.value("is_compaction", false);
+    // A compaction hint must not modify the last historical user message.
+    if (!nemochonk_compaction && params.add_generation_prompt && inputs.prompt_hints && params.tools.is_array() && !params.tools.empty()) {
         params.tool_choice.apply_prompt_hint(params.messages);
     }
 

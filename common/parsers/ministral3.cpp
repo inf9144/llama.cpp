@@ -54,7 +54,27 @@ common_chat_params ministral_3_dialect::init(
         adjusted_messages.push_back(adjusted);
     }
 
-    auto has_tools            = inputs.tools.is_array() && !inputs.tools.empty();
+    const bool codex = tmpl.source().find(COMMON_CHAT_NEMOCHONK_CODEX) != std::string::npos;
+    const bool compaction = codex && inputs.extra_context.is_object() && inputs.extra_context.value("is_compaction", false);
+    auto prompt_tools = inputs.tools;
+    if (codex && prompt_tools.is_array()) {
+        // Keep the freeform patch constraint in the grammar, not in the model-facing schema.
+        for (auto & tool : prompt_tools) {
+            if (!tool.is_object() || !tool.contains("function") || !tool["function"].is_object()) {
+                continue;
+            }
+            auto & fn = tool["function"];
+            if (fn.value("name", "") == "apply_patch" && fn.contains("parameters")) {
+                auto & params = fn["parameters"];
+                if (params.is_object() && params.contains("properties") && params["properties"].is_object() &&
+                        params["properties"].contains("input") && params["properties"]["input"].is_object()) {
+                    params["properties"]["input"].erase("pattern");
+                }
+            }
+        }
+    }
+
+    auto has_tools            = !compaction && inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format  = inputs.json_schema.is_object() && !inputs.json_schema.empty();
     auto extract_reasoning    = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
     auto include_grammar      = true;
@@ -62,8 +82,11 @@ common_chat_params ministral_3_dialect::init(
     data.supports_thinking  = true;
     data.thinking_start_tag = "[THINK]";
     data.thinking_end_tags  = {"[/THINK]", "[TOOL_CALLS]"};
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, /* messages_override = */ adjusted_messages);
-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, /* messages_override = */ adjusted_messages);
+    const std::optional<json> tools_override = codex ? std::optional<json>(prompt_tools) : std::nullopt;
+    const std::optional<json> schema_context = codex && has_response_format ?
+        std::optional<json>(json{{"json_schema", inputs.json_schema}}) : std::nullopt;
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, adjusted_messages, tools_override, schema_context);
+    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, adjusted_messages, tools_override, schema_context);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.preserved_tokens  = {
         "[THINK]",
@@ -93,7 +116,7 @@ common_chat_params ministral_3_dialect::init(
             extract_reasoning ? p.optional("[THINK]" + p.reasoning(p.until_one_of({"[/THINK]", "[TOOL_CALLS]"}))  + p.choice({p.literal("[/THINK]"), p.peek(p.literal("[TOOL_CALLS]"))})) : p.eps();
 
         // Response format parser
-        if (has_response_format) {
+        if (has_response_format && !compaction) {
             // Ministral wants to emit json surrounded by code fences
             return generation_prompt + (reasoning << "```json" << p.content(p.schema(p.json(), "response-format", inputs.json_schema)) << "```");
         }
@@ -104,6 +127,9 @@ common_chat_params ministral_3_dialect::init(
             foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
                 const auto & function = tool.at("function");
                 std::string  name     = function.at("name");
+                if (codex && !inputs.tool_choice.allows(name)) {
+                    return;
+                }
                 const auto   schema   = common_chat_tool_parameters(function);
 
                 tool_choice |=

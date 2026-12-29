@@ -1,0 +1,144 @@
+# NemoChonk Nano 95B A7B: Codex compatibility and ROCm acceptance
+
+This is an isolated migration from `codex-compat` (base
+`9fb091724b5d5fa7cad3136be9276cbdfc8c8b8c`), not a change to the Qwen
+production profile. The stock upstream Mistral template is unchanged.
+The custom template is selected explicitly via `--chat-template-file`.
+
+## What is changed
+
+- Native Mistral wire format, including `[THINK]`, `[TOOL_CALLS]`,
+  `[ARGS]`, and the vision marker. Preserve chronological reasoning,
+  tool results and deferred tool descriptions. No Qwen control tokens.
+- Compaction keeps the regular prompt (static tools included) and appends
+  a final instruction. Suppress automatic tool prompt hints on this path,
+  and disable the tool parser/grammar, not the historical tool definitions.
+  Return an ordinary Responses checkpoint and replay it with the existing bridge.
+- Client reasoning aliases: none/off/minimal/low -> low; medium/high ->
+  high; xhigh/max/ultra -> max. Native Mistral has no reasoning-off mode;
+  "none" is compatibility, not a way to turn reasoning off. Keep the same
+  effort when compacting to retain the exact prefix.
+- Deferred tool allow-lists, custom apply_patch (retain the constraint in
+  the grammar, remove its regex from the prompt), native structured output.
+  All changes are scoped to the explicit NemoChonk-Codex template.
+
+The existing fork-wide Responses bridge, expert cache, prefill miss staging,
+SSD prompt cache and ROCm kernels are reused without new kernel changes.
+NemoChonk's indexer/recurrent/attention graph is upstream. Qwen-specific QSA
+and DFlash paths are **not** forcibly enabled on this architecture.
+Correctness, support for MTP+vision, cache placement, peak VRAM and performance
+must be established by the runs below before considering production.
+
+## First run: 24 + 16 GiB
+
+Stop the production server first. No existing model or SSD cache is removed.
+The harness starts its own loopback server and kills only its process group.
+Models should be in one directory (default `~/models/nemochonk`):
+
+- `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf`
+- `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf` (for comparison)
+- `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`
+- `mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (only vision phase)
+
+Use the actual filenames from ISTA-DASLab's GGUF repository. Local model
+files are never downloaded by the harness. It builds with ROCm 10.1 in a
+separate build directory and runs the C++ regression binaries first.
+
+```bash
+python3 scripts/moe-measure/nemochonk_ab.py --phase quick --quant IQ3_XXS --compaction-smoke
+```
+
+If the GGUFs live elsewhere, add `--models-dir /path/to/ggufs`.
+If both quants are present, omit `--quant IQ3_XXS` to test both.
+Use `--dry-run` to see full argv without building or starting anything.
+For an already built matching binary, use `--binary /path/to/llama-server`.
+Do not use an older binary for the template tests.
+
+Initial placement hypothesis: full GPU layers, CPU input embedding,
+output on ROCm0, 58:42 layer split, standalone MTP on ROCm0 with all of its
+layers offloaded and CPU input embedding. With 40 GiB total, free VRAM on
+each card and graph/compute buffers matter as much as the total. These are
+test defaults, not established production settings. No automatic fit or
+expert cache in the resident experiment; an OOM is valuable evidence.
+In the cache experiment, use explicit host-expert placement and
+`--moe-cache-fit` (or `--cache-mib` for a controlled budget). A cache run can
+be started independently after a resident failure:
+
+```bash
+python3 scripts/moe-measure/nemochonk_ab.py --phase quick --quant IQ3_XXS --placement cache --compaction-smoke
+```
+
+## Acceptance matrix
+
+| Phase | Checks |
+|---|---|
+| quick | 32k context, 8k prompt, cold/warm AR vs MTP-3, actual greedy token IDs, draft acceptance, per-card VRAM. Optional live compaction smoke. |
+| compat | Render normal vs compaction with tools, compare bytes and actual token LCP, Responses SSE checkpoint, cached token count and checkpoint replay. |
+| matrix | MTP lengths 0/1/2/3 on either quant. Compare same token input, same sampler, generated token LCP and speed. |
+| long | 128k/256k/400k/500k allocated ctx with 90% synthetic prompt fill, cold/warm speed and near-450k compaction at final context. |
+| ssd | Evict prompt, restart server, repeat exact token prompt, inspect restored cache and output. |
+| vision | CPU Q8 projector. Synthetic two-color image as both user and tool output through Responses; verify MTP compatibility. |
+| profile | Short standalone rocprofv3 runtime trace and expert trace, summarize kernels/copies/allocations with the existing profiler script. |
+| all | All phases except profile (which is a separate, deliberately intrusive run). |
+
+Run separately rather than launch the entire matrix at once during the first
+iteration. Examples after the first handoff:
+
+```bash
+python3 scripts/moe-measure/nemochonk_ab.py --phase matrix --quant IQ3_XXS --placement cache
+python3 scripts/moe-measure/nemochonk_ab.py --phase compat --quant IQ3_XXS
+python3 scripts/moe-measure/nemochonk_ab.py --phase long --quant IQ3_XXS
+python3 scripts/moe-measure/nemochonk_ab.py --phase ssd --quant IQ3_XXS
+python3 scripts/moe-measure/nemochonk_ab.py --phase vision --quant IQ3_XXS
+python3 scripts/moe-measure/nemochonk_ab.py --phase profile --quant IQ3_XXS --measure
+```
+
+Use `--case` with a substring of the dry-run label to rerun a single case,
+`--tensor-split` to adjust card placement, `--contexts` to select long
+contexts, `--long-draft 0` for AR controls, `--trace` to collect expert
+routing, and `--measure` for the instrumented build. Do not compare profiled
+or instrumented throughput directly with non-instrumented throughput.
+The optional `--workload` must be a sanitized text file; the archive retains
+all request/response data. The synthetic workload measures fill/compute and
+cache behavior, not long-context reasoning quality.
+
+## Handoff and gates
+
+Return the printed `bench-results/nemochonk-*-handoff.tar.gz`.
+It includes revision, model sizes, binary/template hashes, commands,
+build/test logs, server logs, sampled GPU/host memory, exact completion
+tokens, JSON timings and API/SSE logs, and optional trace CSVs/summary.
+It retains failures (including load OOMs) and proceeds with independent cases.
+SSD snapshots remain in their isolated cache directory outside the archive;
+delete manually when no longer needed. Each case defaults to a 20,000 MiB
+SSD cache budget; keep adequate free space if running a large matrix.
+Do not start a parallel production server while measuring.
+
+The report's "ok" is a completed experiment, not a production approval.
+Review these separately:
+1. C++ tests pass, unchanged Qwen regression; native chat, tools, structured
+   response and Responses event lifecycle correct.
+2. Compaction byte and token LCP are exact, cached tokens close to the prior
+   input length (short provisional tolerance 5%, capped at a checkpoint
+   interval), usable summary, no tool event and replay works.
+   Exact token LCP alone does not prove the KV/recurrent state was reused.
+3. No significant MTP correctness regression; greedy-token divergences are
+   investigated rather than assumed to be errors (batch-dependent numerics).
+   Quant comparisons are not exact-output equivalence tests.
+4. No OOM, fallback or hidden placement regressions, acceptable per-GPU
+   peaks and warm/cold speed. Check graph splits, KV and expert-cache budgets.
+5. SSD actually restores tokens after process restart. CPU vision works
+   for user and tool images. Only after these pass choose production settings.
+
+## Candidate production configuration (after measurement)
+
+Keep existing Codex provider, API and catalog alias. Use
+`model_context_window = 500000` and
+`model_auto_compact_token_limit = 450000` in the Codex config, and update
+matching context values in the model catalog. Use high default client
+reasoning, preserve prior reasoning, and do not claim that none disables it.
+Set the server's context size to 500000 (or a verified aligned allocation),
+reasoning budget 24000, `--reasoning-preserve`, CPU projector, and the explicit
+NemoChonk template. Generate the provisional argv with the harness dry-run.
+The production split, cache budgets, batch sizes and MTP n-max must be chosen
+from the actual logs; no production files are overwritten.

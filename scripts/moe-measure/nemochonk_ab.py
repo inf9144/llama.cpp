@@ -1,0 +1,597 @@
+#!/usr/bin/env python3
+"""NemoChonk Codex migration: isolated ROCm runs, evidence and handoff."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import dataclasses
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import zlib
+
+from rocm_build import ROOT, SDK, build_targets, rocm_env
+
+REPO = "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"
+PREFIX = "NemoChonk-Nano-95B-A7B-Preview"
+TEMPLATE = ROOT / "models/templates/llama-cpp-nemochonk-based-codex.jinja"
+QUANTS = ("IQ3_S", "IQ3_XXS")
+TESTS = ("test-nemochonk-codex-template", "test-qwen38-codex-template",
+         "test-responses", "test-prompt-cache-ssd", "test-arg-parser")
+TOOLS = [{"type": "function", "name": "read_note", "description": "Read a note",
+          "parameters": {"type": "object", "properties": {"name": {"type": "string"}},
+                         "required": ["name"]}}]
+FIXTURE = """Design notes for a C++ build system: each stage has an explicit dependency.
+A cache key includes the source version, operation, input shape and precision.
+Verify failure handling with deterministic tests. Preserve the measured timings.
+The test environment has two accelerators linked over PCIe. Check each device's
+peak memory and ensure that reload does not silently change the configuration.
+"""
+
+
+@dataclasses.dataclass(frozen=True)
+class Case:
+    quant: str
+    context: int
+    draft: int
+    placement: str
+    workload: str = "bench"
+
+    @property
+    def label(self):
+        return f"{self.quant}-{self.context}-mtp{self.draft}-{self.placement}-{self.workload}"
+
+
+def say(message):
+    print(f"[{dt.datetime.now():%H:%M:%S}] {message}", flush=True)
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def sha(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", str(ROOT), *args], text=True).strip()
+
+
+def lcp(left, right):
+    for i, (a, b) in enumerate(zip(left, right)):
+        if a != b:
+            return i
+    return min(len(left), len(right))
+
+
+def make_plan(args):
+    chosen = args.quant or list(QUANTS)
+    phases = ("quick", "matrix", "compat", "long", "ssd", "vision") if args.phase == "all" else (args.phase,)
+    cases = []
+    for phase in phases:
+        default = "resident" if phase in ("quick", "matrix") else "cache"
+        placement = default if args.placement == "auto" else args.placement
+        if phase in ("quick", "matrix"):
+            drafts = (0, 3) if phase == "quick" else tuple(args.draft_lengths)
+            cases.extend(Case(q, args.short_context, d, placement) for q in chosen for d in drafts)
+        elif phase == "long":
+            quant = args.quant[0] if args.quant else "IQ3_XXS"
+            cases.extend(Case(quant, c, args.long_draft, placement, "long") for c in args.contexts)
+        elif phase == "vision":
+            cases.append(Case(args.quant[0] if args.quant else "IQ3_XXS", args.short_context,
+                              args.long_draft, placement, "vision"))
+        elif phase in ("compat", "ssd", "profile"):
+            cases.append(Case(args.quant[0] if args.quant else "IQ3_XXS", args.short_context,
+                              args.long_draft, placement, phase))
+    return [c for c in dict.fromkeys(cases) if not args.case or args.case in c.label]
+
+
+class HTTP:
+    def __init__(self, port, timeout, folder):
+        self.base = f"http://127.0.0.1:{port}"
+        self.timeout = timeout
+        self.folder = folder
+
+    def request(self, name, endpoint, payload=None, stream=False):
+        if payload is not None:
+            write_json(self.folder / f"{name}-request.json", payload)
+        req = urllib.request.Request(self.base + endpoint, None if payload is None else json.dumps(payload).encode(),
+                                     {"Content-Type": "application/json"})
+        start = time.monotonic()
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                if stream:
+                    events, first = [], None
+                    event_name = ""
+                    with (self.folder / f"{name}.sse").open("wb") as target:
+                        for raw in response:
+                            target.write(raw)
+                            target.flush()
+                            line = raw.decode("utf-8").strip()
+                            if line.startswith("event:"):
+                                event_name = line[6:].strip()
+                            elif line.startswith("data:") and line[5:].strip() != "[DONE]":
+                                value = json.loads(line[5:])
+                                if event_name.endswith(".delta") and first is None:
+                                    first = time.monotonic() - start
+                                events.append({"event": event_name, "data": value})
+                    final = [e for e in events if e["event"] in ("response.completed", "response.incomplete", "response.failed")]
+                    if len(final) != 1:
+                        raise ValueError(f"{name}: expected exactly one terminal Responses event, got {len(final)}")
+                    data = final[0]["data"]
+                    data = dict(data.get("response", data), timings=data.get("timings", {}))
+                    data["_event"] = final[0]["event"]
+                    data["_first_delta_s"] = first
+                    data["_output_item_events"] = [e for e in events if e["event"] in ("response.output_item.added", "response.output_item.done")]
+                else:
+                    data = json.load(response)
+        except urllib.error.HTTPError as error:
+            (self.folder / f"{name}-http-error.txt").write_bytes(error.read())
+            raise RuntimeError(f"{name}: HTTP {error.code}") from error
+        data["_wall_s"] = time.monotonic() - start
+        write_json(self.folder / f"{name}-response.json", data)
+        return data
+
+
+def port_open(port):
+    with socket.socket() as sock:
+        sock.settimeout(.3)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def memory_sample():
+    result = {"time": time.time(), "gpus": {}}
+    for dev in Path("/sys/class/drm").glob("card[0-9]*/device"):
+        try:
+            total = int((dev / "mem_info_vram_total").read_text())
+            used = int((dev / "mem_info_vram_used").read_text())
+            result["gpus"][dev.resolve().name] = {"total": total, "used": used}
+        except (OSError, ValueError):
+            pass
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            key, _, value = line.partition(":")
+            if key in ("MemAvailable", "MemTotal", "SwapFree"):
+                result[key] = int(value.split()[0]) * 1024
+    except (OSError, ValueError):
+        pass
+    return result
+
+
+@contextlib.contextmanager
+def server(command, env, folder, args, suffix=""):
+    if port_open(args.port):
+        raise RuntimeError(f"Port {args.port} already in use; stop your other server first")
+    folder.mkdir(parents=True, exist_ok=True)
+    write_json(folder / f"launch{suffix}.json", {"argv": command, "env": {
+        key: env[key] for key in ("ROCM_PATH", "HIP_VISIBLE_DEVICES", "GGML_ROCM_MALLOC_STAGE_POOL",
+                                   "GGML_ROCM_MALLOC_STAGE_POOL_MIB", "LLAMA_MOE_CACHE_TRACE") if key in env}})
+    stop = threading.Event()
+    with (folder / f"memory{suffix}.jsonl").open("w") as memory:
+        def monitor():
+            while not stop.is_set():
+                memory.write(json.dumps(memory_sample()) + "\n")
+                memory.flush()
+                stop.wait(.5)
+        thread = threading.Thread(target=monitor, daemon=True)
+        thread.start()
+        proc = None
+        try:
+            with (folder / f"server{suffix}.log").open("wb") as log:
+                proc = subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                        start_new_session=True)
+                deadline = time.monotonic() + args.startup_timeout
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        raise RuntimeError(f"llama-server exited {proc.returncode}; see server log")
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{args.port}/health", timeout=2) as res:
+                            if json.load(res).get("status") == "ok":
+                                break
+                    except (OSError, ValueError):
+                        pass
+                    time.sleep(.5)
+                else:
+                    raise TimeoutError("llama-server did not become ready")
+                yield HTTP(args.port, args.timeout, folder)
+        finally:
+            if proc is not None:
+                # The profiler may have spawned llama-server. Terminate only our process group.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGINT if command[0].endswith("rocprofv3") else signal.SIGTERM)
+                try:
+                    proc.wait(timeout=45)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+            stop.set()
+            thread.join(2)
+
+
+def model_path(args, case):
+    return args.models_dir / f"{PREFIX}-GSQ-RCO-{case.quant}.gguf"
+
+
+def command_for(args, case, binary, cache_dir):
+    cmd = [str(binary), "-m", str(model_path(args, case)), "--alias", "llama-cpp",
+           "--device", args.devices, "--split-mode", "layer", "--tensor-split", args.tensor_split,
+           "--gpu-layers", "all", "--fit", "off", "--fit-target", args.fit_target,
+           "--load-mode", "mmap", "--lazy-mode", "on", "--cache-ram", "0",
+           "--cache-ssd-dir", str(cache_dir), "--cache-ssd-size", str(args.ssd_mib),
+           "--cache-ssd-io", "streaming", "--ctx-size", str(case.context), "--parallel", "1",
+           "--ctx-checkpoints", "24", "--checkpoint-min-step", "2048",
+           "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--flash-attn", "on",
+           "--jinja", "--chat-template-file", str(TEMPLATE), "--reasoning-preserve",
+           "--reasoning-budget", "24000", "--no-mmproj-offload",
+           "--override-tensor", "^token_embd[.]weight$=CPU",
+           "--override-tensor", "^output[.](weight|scale|input_scale)$=" + args.devices.split(",")[0],
+           "--batch-size", str(args.batch), "--ubatch-size", str(args.ubatch),
+           "--threads", str(args.threads), "--threads-batch", str(args.threads),
+           "--no-context-shift", "--metrics", "--no-webui", "--host", "127.0.0.1",
+           "--port", str(args.port), "-lv", "4"]
+    if case.placement == "cache":
+        # Explicit MoE placement is required: --moe-cache-fit preserves our tensor overrides.
+        cmd += ["--n-cpu-moe", str(args.cpu_moe_layers)]
+        if args.cache_mib:
+            cmd += ["--moe-cache-mib", args.cache_mib]
+        else:
+            cmd += ["--moe-cache-fit"]
+    if case.draft:
+        cmd += ["--spec-type", "draft-mtp", "--model-draft", str(args.models_dir / f"mtp-{PREFIX}-MXFP4.gguf"),
+                "--spec-draft-device", args.draft_device, "--spec-draft-ngl", "all",
+                "--spec-draft-override-tensor", "^token_embd[.]weight$=CPU",
+                "--spec-draft-n-max", str(case.draft),
+                "--spec-draft-sampling", "greedy", "--spec-draft-type-k", "q8_0",
+                "--spec-draft-type-v", "q8_0", "--spec-draft-n-ubatch", str(args.draft_ubatch)]
+    else:
+        cmd += ["--spec-type", "none"]
+    if case.workload == "vision":
+        cmd += ["--mmproj", str(args.models_dir / f"mmproj-{PREFIX}-Q8_0.gguf")]
+    else:
+        cmd += ["--no-mmproj"]
+    return cmd
+
+
+def tokenize(http, name, text, special=False):
+    return http.request(name, "/tokenize", {"content": text, "add_special": False, "parse_special": special})["tokens"]
+
+
+def text_workload(args, target):
+    base = args.workload.read_text(encoding="utf-8") if args.workload else FIXTURE
+    # Distinct headings give every repeated document different token positions.
+    return "\n".join(f"Section {i:06}:\n{base}" for i in range(max(1, target)))
+
+
+def raw_bench(http, args, case):
+    target = min(args.prompt_tokens if case.workload != "long" else int(case.context * .9),
+                 case.context - args.completion - 2048)
+    block = tokenize(http, "tokenize-fixture", text_workload(args, 1 if args.workload else 40))
+    if not block:
+        raise ValueError("fixture produced no tokens")
+    tokens = (block * ((target + len(block) - 1) // len(block)))[:target]
+    request = dict(prompt=tokens, seed=42, temperature=0.0, samplers=["temperature"], n_predict=args.completion,
+                   cache_prompt=True, return_tokens=True, stream=False, n_probs=0)
+    cold = http.request("cold", "/completion", request)
+    warm = http.request("warm", "/completion", request)
+    # No claim of identical output at different batch layouts; report the common prefix precisely.
+    ct, wt = cold.get("tokens", []), warm.get("tokens", [])
+    if not ct or not wt:
+        raise ValueError("raw completion did not return token IDs")
+    return {"prompt_tokens": len(tokens), "cold": cold.get("timings", {}), "warm": warm.get("timings", {}),
+            "cold_wall_s": cold["_wall_s"], "warm_wall_s": warm["_wall_s"],
+            "cold_tokens": ct, "warm_tokens": wt, "cold_warm_lcp": lcp(ct, wt),
+            "cold_warm_tokens_equal": ct == wt}, request
+
+
+def compaction(http, args, case, long=False):
+    content = text_workload(args, 2)
+    if long:
+        target = min(450000, int(case.context*.90)) - 2048
+        probe = tokenize(http, "compact-probe", content)
+        content = text_workload(args, max(1, int(2 * target / max(1, len(probe)))))
+        actual = tokenize(http, "compact-check-length", content)
+        # Keep a generous output reserve, without silently pretending to hit 450k.
+        if len(actual) > case.context - 8192:
+            content = text_workload(args, max(1, int(2 * (case.context - 8192) / max(1, len(probe)))))
+    user = {"role": "user", "content": "Remember checkpoint key NEMO-4517. " + content +
+            "\nReply ACK without calling any tool."}
+    body = {"model": "llama-cpp", "input": [{"role": "developer", "content": "Preserve checkpoint keys."}, user],
+            "tools": TOOLS, "reasoning": {"effort": "medium"}, "stream": True,
+            "max_output_tokens": 64, "extra_params": {"temperature": 0.0, "seed": 42, "cache_prompt": True,
+                                                      "reasoning_budget_tokens": 32}}
+    # /apply-template uses the same server chat parser as Responses. Compare the
+    # actual rendered bytes AND the token IDs, rather than infer LCP from timings.
+    chat = {"messages": [{"role":"system","content":body["input"][0]["content"]}, user],
+            "tools": [{"type":"function","function":{k:v for k,v in t.items() if k != "type"}} for t in TOOLS],
+            "reasoning_effort":"medium"}
+    normal_prompt = http.request("template-normal", "/apply-template", chat)["prompt"]
+    compact_prompt = http.request("template-compaction", "/apply-template",
+                                  dict(chat, chat_template_kwargs={"is_compaction":True}))["prompt"]
+    nt = tokenize(http, "template-normal-tokens", normal_prompt, special=True)
+    ct = tokenize(http, "template-compaction-tokens", compact_prompt, special=True)
+    prefix = {"bytes_preserved":compact_prompt.startswith(normal_prompt),
+              "normal_tokens":len(nt), "token_lcp":lcp(nt,ct)}
+    write_json(http.folder/"template-prefix.json", prefix)
+    if not prefix["bytes_preserved"] or prefix["token_lcp"] != len(nt):
+        raise ValueError(f"compaction prefix changed: {prefix}")
+    seed = http.request("compact-seed", "/v1/responses", body, stream=True)
+    trigger = dict(body, input=body["input"] + [{"type": "compaction_trigger"}], max_output_tokens=args.compaction_tokens,
+                   extra_params=dict(body["extra_params"], reasoning_budget_tokens=256))
+    compact = http.request("compact", "/v1/responses", trigger, stream=True)
+    items = [i for i in compact.get("output", []) if i.get("type") == "compaction"]
+    calls = [i for i in compact.get("output", []) if i.get("type") in ("function_call", "custom_tool_call", "tool_search_call")]
+    payload = items[0].get("encrypted_content", "") if len(items) == 1 else ""
+    if not payload.startswith("llama.cpp.compaction.v1\n") or not payload.split("\n", 1)[1].strip() or calls:
+        raise ValueError("compaction did not produce exactly one non-empty checkpoint without tool calls")
+    if len([e for e in compact["_output_item_events"] if e["data"].get("item", {}).get("type") == "compaction"]) != 2:
+        raise ValueError("compaction did not emit one added/done lifecycle")
+    prior = seed.get("usage", {}).get("input_tokens", 0)
+    cached = compact.get("usage", {}).get("input_tokens_details", {}).get("cached_tokens", 0)
+    replay = dict(body, input=[body["input"][0], items[0], {"role":"user","content":"What is the checkpoint key?"}])
+    resumed = http.request("compact-replay", "/v1/responses", replay, stream=True)
+    return dict(template_prefix=prefix, seed_input_tokens=prior, cache_n=cached, reuse_ratio=cached / max(1, prior),
+                reuse_pass=prior > 0 and cached >= prior - min(2048, max(1, int(prior * .05))),
+                checkpoint_chars=len(payload), key_in_checkpoint="NEMO-4517" in payload,
+                key_in_resumed="NEMO-4517" in json.dumps(resumed.get("output", [])),
+                completed=compact.get("status") == "completed", timings=compact.get("timings", {}),
+                wall_s=compact["_wall_s"])
+
+
+def vision(http):
+    import base64
+    def chunk(name, data):
+        return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data) & 0xffffffff)
+    # Deterministic two-color test image, not a private user screenshot.
+    row = b"\0" + b"\xff\0\0" * 64 + b"\0\0\xff" * 64
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 128, 64, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(row * 64)) + chunk(b"IEND", b"")
+    (http.folder / "vision-fixture.png").write_bytes(png)
+    image = {"type": "input_image", "image_url": "data:image/png;base64," + base64.b64encode(png).decode()}
+    base = {"model":"llama-cpp","reasoning":{"effort":"low"},"max_output_tokens":256,"stream":True,
+            "extra_params":{"temperature":0.0,"seed":42,"reasoning_budget_tokens":64}}
+    user = {"role":"user","content":[{"type":"input_text","text":"Which colors are on the left and right?"}, image]}
+    first = http.request("vision-user", "/v1/responses", dict(base, input=[user]), stream=True)
+    second = http.request("vision-tool", "/v1/responses", dict(base, tools=TOOLS, input=[
+        {"role":"user","content":"Describe the image returned by the tool. Which colors are on the left and right?"},
+        {"type":"function_call","name":"read_note","call_id":"image1","arguments":'{"name":"image"}'},
+        {"type":"function_call_output","call_id":"image1","output":[image]}]), stream=True)
+    def colors(result):
+        text = json.dumps(result.get("output", [])).lower()
+        return "red" in text and "blue" in text
+    return {"user_colors_present":colors(first), "tool_colors_present":colors(second)}
+
+
+def run_case(args, env, binary, case, folder, cache_dir):
+    folder.mkdir(parents=True)
+    cache_dir.mkdir(parents=True)
+    cmd = command_for(args, case, binary, cache_dir)
+    local_env = dict(env)
+    if args.trace or case.workload == "profile":
+        local_env["LLAMA_MOE_CACHE_TRACE"] = str(folder / "expert-routing.trace")
+    if case.workload == "profile":
+        profiler = shutil.which("rocprofv3", path=env.get("PATH"))
+        if not profiler:
+            raise RuntimeError("rocprofv3 not found in ROCm SDK")
+        cmd = [profiler, "--runtime-trace", "--output-format", "csv",
+               "--output-directory", str(folder / "gpu-raw"), "--", *cmd]
+    result = {}
+    with server(cmd, local_env, folder, args) as http:
+        http.request("props", "/props")
+        if case.workload == "vision":
+            result["vision"] = vision(http)
+        elif case.workload == "compat":
+            result["compaction"] = compaction(http, args, case)
+        else:
+            result["bench"], request = raw_bench(http, args, case)
+            if case.workload == "long" and case.context == max(args.contexts):
+                result["compaction"] = compaction(http, args, case, long=True)
+            elif case.workload == "bench" and args.compaction_smoke:
+                result["compaction"] = compaction(http, args, case)
+            if case.workload == "ssd":
+                # Displace the active slot to persist its long prompt before restarting.
+                http.request("ssd-displace", "/completion", dict(request, prompt="An unrelated request.", n_predict=4))
+    if case.workload == "ssd":
+        with server(cmd, local_env, folder, args, "-restart") as http:
+            restored = http.request("ssd-restore", "/completion", request)
+        result["ssd"] = {"restored_timing":restored.get("timings", {}),
+                         "reused_prompt":restored.get("timings", {}).get("cache_n", 0) > 0,
+                         "same_tokens":restored.get("tokens") == result["bench"]["cold_tokens"],
+                         "cache_files":len([p for p in cache_dir.rglob("*") if p.is_file()])}
+    peaks = {}
+    for path in folder.glob("memory*.jsonl"):
+        for line in path.read_text().splitlines():
+            for dev, mem in json.loads(line)["gpus"].items():
+                peaks[dev] = max(peaks.get(dev, 0), mem["used"])
+    result["peak_driver_vram_bytes"] = peaks
+    if case.workload == "profile":
+        subprocess.run([sys.executable, str(ROOT/"scripts/moe-measure/profile.py"), str(folder/"gpu-raw"),
+                        "--output", str(folder/"gpu-summary.json")], check=True)
+    return result
+
+
+def compare_cases(results):
+    comparisons = []
+    for left in results:
+        if left.get("status") != "ok" or left["case"]["draft"] != 0 or "bench" not in left["result"]:
+            continue
+        a = left["case"]
+        for right in results:
+            if right.get("status") != "ok" or right["case"]["draft"] == 0 or "bench" not in right["result"]:
+                continue
+            b = right["case"]
+            if any(a[k] != b[k] for k in ("quant","context","placement","workload")):
+                continue
+            x, y = left["result"]["bench"], right["result"]["bench"]
+            comparisons.append({"quant":a["quant"],"context":a["context"], "draft":b["draft"],
+                                "same_greedy_tokens":x["cold_tokens"] == y["cold_tokens"],
+                                "token_lcp":lcp(x["cold_tokens"],y["cold_tokens"]),
+                                "ar_decode_tps":x["cold"].get("predicted_per_second"),
+                                "mtp_decode_tps":y["cold"].get("predicted_per_second"),
+                                "draft_n":y["cold"].get("draft_n"),"draft_accepted":y["cold"].get("draft_n_accepted")})
+    return comparisons
+
+
+def archive(folder):
+    # No GGUFs, caches or core dumps in the handoff. Caches live outside the report.
+    path = folder.with_name(folder.name + "-handoff.tar.gz")
+    with tarfile.open(path, "w:gz") as tar:
+        for file in sorted(folder.rglob("*")):
+            if file.is_file() and not file.is_symlink() and file.name != "core" and not file.name.startswith("core."):
+                tar.add(file, arcname=str(Path(folder.name) / file.relative_to(folder)))
+    return path
+
+
+def int_list(text):
+    return [int(x) for x in text.split(",")]
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--phase", choices=("quick","matrix","compat","long","ssd","vision","profile","all"), default="quick")
+    p.add_argument("--quant", action="append", choices=QUANTS)
+    p.add_argument("--case", help="Run only labels containing this substring (use --dry-run to list)")
+    p.add_argument("--placement", choices=("auto","resident","cache"), default="auto")
+    p.add_argument("--models-dir", type=Path, default=Path.home() / "models/nemochonk")
+    p.add_argument("--rocm", type=Path, default=SDK)
+    p.add_argument("--build-dir", type=Path, default=ROOT / "build-rocm-nemochonk")
+    p.add_argument("--binary", type=Path, help="Reuse an already built llama-server; skips build")
+    p.add_argument("--skip-tests", action="store_true", help="Skip C++ regression binaries (recorded in report)")
+    p.add_argument("--jobs", type=int, default=16)
+    p.add_argument("--devices", default="ROCm0,ROCm1")
+    p.add_argument("--draft-device", default="ROCm0")
+    p.add_argument("--tensor-split", default="58,42", help="Layer ratio; provisional, adjust with measured VRAM")
+    p.add_argument("--fit-target",default="768,512",help="Per-device free MiB for cache fitter")
+    p.add_argument("--cpu-moe-layers", type=int, default=40, help="Main layers with host experts in cache cases")
+    p.add_argument("--cache-mib", help="Explicit per-device expert cache budget instead of --moe-cache-fit")
+    p.add_argument("--short-context",type=int,default=32768)
+    p.add_argument("--contexts",type=int_list,default=[128000,256000,400000,500000])
+    p.add_argument("--draft-lengths",type=int_list,default=[0,1,2,3])
+    p.add_argument("--long-draft",type=int,default=3)
+    p.add_argument("--batch",type=int,default=1024)
+    p.add_argument("--ubatch",type=int,default=256)
+    p.add_argument("--draft-ubatch",type=int,default=256)
+    p.add_argument("--threads",type=int,default=16)
+    p.add_argument("--prompt-tokens",type=int,default=8192)
+    p.add_argument("--completion",type=int,default=128)
+    p.add_argument("--compaction-tokens",type=int,default=2048)
+    p.add_argument("--compaction-smoke",action="store_true", help="Run real Responses compaction on each short case")
+    p.add_argument("--ssd-mib",type=int,default=20000)
+    p.add_argument("--workload",type=Path,help="Optional sanitized text fixture; included in request logs")
+    p.add_argument("--trace",action="store_true",help="Record selected-expert trace (may be very large)")
+    p.add_argument("--measure",action="store_true",help="Build with LLAMA_MOE_MEASURE (separate build dir recommended)")
+    p.add_argument("--port",type=int,default=18080)
+    p.add_argument("--startup-timeout",type=int,default=1200)
+    p.add_argument("--timeout",type=int,default=7200)
+    p.add_argument("--output",type=Path,default=ROOT/"bench-results")
+    p.add_argument("--cache-root",type=Path,default=Path.home()/".cache/llama-nemochonk-bench")
+    p.add_argument("--dry-run",action="store_true",help="Print exact planned cases/argv without building or running")
+    args = p.parse_args()
+    args.models_dir=args.models_dir.expanduser().resolve()
+    if args.measure and args.build_dir == ROOT/"build-rocm-nemochonk":
+        args.build_dir=ROOT/"build-rocm-nemochonk-measure"
+    if args.workload:
+        args.workload=args.workload.expanduser().resolve()
+    for name in ("jobs","batch","ubatch","draft_ubatch","threads","prompt_tokens","completion","short_context","ssd_mib","timeout","startup_timeout","compaction_tokens"):
+        if getattr(args,name) <= 0:
+            p.error(f"--{name.replace('_','-')} must be positive")
+    if args.ubatch > args.batch or args.draft_ubatch > args.batch or min(args.contexts+[args.short_context]) <= args.completion + 4096:
+        p.error("invalid batch or context size")
+    if any(d not in (0,1,2,3) for d in args.draft_lengths+[args.long_draft]) or not 1 <= args.cpu_moe_layers <= 40:
+        p.error("draft lengths 0..3, CPU MoE layers 1..40")
+    cases=make_plan(args)
+    if not cases:
+        p.error("no matching cases")
+    binary=(args.binary or args.build_dir/"bin/llama-server").expanduser().resolve()
+    stamp=dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    if args.dry_run:
+        for case in cases:
+            print(json.dumps({"case":dataclasses.asdict(case),"argv":command_for(args,case,binary,args.cache_root/stamp/case.label)},ensure_ascii=False))
+        return 0
+    if port_open(args.port):
+        p.error(f"port {args.port} already occupied")
+    required={model_path(args,c) for c in cases}
+    if any(c.draft for c in cases):
+        required.add(args.models_dir/f"mtp-{PREFIX}-MXFP4.gguf")
+    if any(c.workload=="vision" for c in cases):
+        required.add(args.models_dir/f"mmproj-{PREFIX}-Q8_0.gguf")
+    missing=[str(x) for x in sorted(required) if not x.is_file()]
+    if missing:
+        p.error("missing GGUF files:\n"+"\n".join(missing)+"\nDownload from "+REPO)
+    folder=(args.output/f"nemochonk-{stamp}-{os.getpid()}").resolve()
+    folder.mkdir(parents=True)
+    cache=(args.cache_root/folder.name).expanduser().resolve()
+    if cache == folder or folder in cache.parents:
+        p.error("cache root must be outside the handoff directory")
+    report={"revision":git("rev-parse","HEAD"),"dirty":git("status","--short"),"args":vars(args),
+            "cases":[],"tests":{},"complete":False}
+    report["args"]={k:str(v) if isinstance(v,Path) else v for k,v in report["args"].items()}
+    report["models"]=[{"path":str(f),"size":f.stat().st_size,"mtime_ns":f.stat().st_mtime_ns} for f in sorted(required)]
+    def save():
+        write_json(folder/"report.json",report)
+    try:
+        env=rocm_env(args.rocm)
+        env.update(GGML_ROCM_MALLOC_STAGE_POOL="1",GGML_ROCM_MALLOC_STAGE_POOL_MIB="512")
+        env.pop("GGML_ROCM_MALLOC_STAGE_POOL_TENSOR",None)
+        if not args.binary:
+            targets=("llama-server",)+(() if args.skip_tests else TESTS)
+            build_targets(ROOT,args.build_dir.resolve(),env,args.jobs,args.measure,targets,
+                          extra=("-DLLAMA_BUILD_TOOLS=ON","-DLLAMA_BUILD_SERVER=ON","-DLLAMA_BUILD_TESTS=ON",
+                                 "-DLLAMA_BUILD_UI=OFF","-DLLAMA_USE_PREBUILT_UI=OFF"),log=folder/"build.log")
+        report["binary"]={"path":str(binary),"sha256":sha(binary)}
+        report["template_sha256"]=sha(TEMPLATE)
+        for command in (("lspci","-nnk"), ("lscpu",), ("uname","-a"), ("rocminfo",)):
+            if shutil.which(command[0], path=env.get("PATH")):
+                with (folder/f"{command[0]}.txt").open("wb") as log:
+                    subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=60, check=False)
+        if not args.skip_tests:
+            for test in TESTS:
+                say(f"Regression: {test}")
+                with (folder/f"{test}.log").open("wb") as log:
+                    subprocess.run([str(binary.parent/test)],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT,
+                                   timeout=600,check=True)
+                report["tests"][test]="passed"
+                save()
+        else:
+            report["tests"]["skipped"]=True
+        for case in cases:
+            say(case.label)
+            entry={"case":dataclasses.asdict(case),"status":"started"}
+            report["cases"].append(entry)
+            save()
+            try:
+                entry["result"]=run_case(args,env,binary,case,folder/case.label,cache/case.label)
+                entry["status"]="ok"
+            except Exception as error:
+                entry.update(status="failed",error=f"{type(error).__name__}: {error}")
+                say(entry["error"])
+            finally:
+                save()
+        report["comparisons"]=compare_cases(report["cases"])
+        report["complete"]=all(e["status"]=="ok" for e in report["cases"])
+    except (Exception,KeyboardInterrupt) as error:
+        report["error"]=f"{type(error).__name__}: {error}"
+        say(report["error"])
+    finally:
+        save()
+        say(f"Handoff: {archive(folder)}")
+        say(f"SSD snapshots (not archived): {cache}")
+    return 0 if report["complete"] else 1
+
+
+if __name__=="__main__":
+    sys.exit(main())

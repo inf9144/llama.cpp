@@ -1,0 +1,159 @@
+#include "chat.h"
+#include "server-chat.h"
+#include "server-common.h"
+#include "../src/llama-grammar.h"
+
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <stdexcept>
+#include <string>
+
+static void check(bool result, const char * message) {
+    if (!result) {
+        throw std::runtime_error(message);
+    }
+}
+
+static std::string read_template(const char * name) {
+    std::ifstream file(name);
+    check(bool(file), "cannot open template");
+    return std::string(std::istreambuf_iterator<char>(file), {});
+}
+
+static common_chat_session request(const server_chat_params & opt, const json & body) {
+    auto chat = server_chat_convert_responses_to_chatcmpl(body);
+    std::vector<raw_buffer> files;
+    common_chat_session session;
+    oaicompat_chat_params_parse(nullptr, chat, opt, files, session);
+    return session;
+}
+
+static bool accepts(const std::string & grammar_str, const std::string & input) {
+    auto * grammar = llama_grammar_init_impl(nullptr, grammar_str.c_str(), "root", false, nullptr, 0, nullptr, 0);
+    if (!grammar) {
+        return false;
+    }
+    bool ok = false;
+    try {
+        for (char c : input) {
+            llama_grammar_accept_str(*grammar, std::string(1, c));
+        }
+        for (const auto & stack : llama_grammar_get_stacks(grammar)) {
+            ok |= stack.empty();
+        }
+    } catch (const std::runtime_error &) {
+        ok = false;
+    }
+    llama_grammar_free_impl(grammar);
+    return ok;
+}
+
+int main() try {
+    const auto src = read_template("models/templates/llama-cpp-nemochonk-based-codex.jinja");
+    server_chat_params opt{};
+    opt.use_jinja = true;
+    opt.prefill_assistant = true;
+    opt.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+    opt.tmpls = common_chat_templates_ptr(common_chat_templates_init(nullptr, src, "<s>", "</s>"));
+    const auto tool = json::parse(R"({"type":"function","name":"read_file","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}})");
+    const auto patch = json::parse(R"({"type":"custom","name":"apply_patch","description":"Edit files"})");
+    const auto search = json::parse(R"({"type":"tool_search","execution":"client","description":"Find a tool","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}})");
+    auto body = json::parse(R"({"input":[{"role":"developer","content":"Stable developer instructions."},{"role":"user","content":"Inspect the project."}],"reasoning":{"effort":"medium"}})");
+    body["tools"] = json::array({tool, patch, search});
+    const auto first = request(opt, body).prompt().str();
+    check(first.find("[SYSTEM_PROMPT]Stable developer instructions.[/SYSTEM_PROMPT]") != std::string::npos, "developer role");
+    check(first.find("[AVAILABLE_TOOLS]") != std::string::npos, "static tools missing");
+    check(first.find("\"pattern\"") == std::string::npos, "apply_patch regex leaked into model prompt");
+
+    for (const auto & alias : {std::pair<const char *, const char *>{"none","low"}, {"off","low"}, {"minimal","low"},
+                              {"low","low"}, {"medium","high"}, {"high","high"}, {"xhigh","max"}, {"max","max"}, {"ultra","max"}}) {
+        auto effort_body = body;
+        effort_body["reasoning"]["effort"] = alias.first;
+        const auto prompt = request(opt, effort_body).prompt().str();
+        auto start = prompt.find("[MODEL_SETTINGS]");
+        auto end = prompt.find("[/MODEL_SETTINGS]");
+        check(start != std::string::npos && end != std::string::npos, "model settings missing");
+        start += std::string("[MODEL_SETTINGS]").size();
+        check(json::parse(prompt.substr(start, end-start)).at("reasoning_effort") == alias.second, "incorrect reasoning alias");
+    }
+    auto invalid = body;
+    invalid["reasoning"]["effort"] = "bogus";
+    bool rejected = false;
+    try { request(opt, invalid); } catch (const std::exception &) { rejected = true; }
+    check(rejected, "unknown effort accepted");
+
+    body["input"].push_back(json::parse(R"({"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"Read the source."}]})"));
+    body["input"].push_back(json::parse(R"({"type":"function_call","call_id":"c1","name":"read_file","arguments":"{\"path\":\"a.cpp\"}"})"));
+    body["input"].push_back(json::parse(R"({"type":"function_call_output","call_id":"c1","output":"source"} )"));
+    body["input"].push_back(json::parse(R"({"role":"developer","content":"Later developer instruction."})"));
+    body["input"].push_back(json::parse(R"({"role":"user","content":"Continue."})"));
+    const auto normal = request(opt, body).prompt().str();
+    check(normal.compare(0, first.size(), first) == 0, "historical prefix changed");
+    check(normal.find("[THINK]Read the source.[/THINK]") != std::string::npos, "reasoning replay lost");
+    check(normal.find("[TOOL_CALLS]read_file[ARGS]") != std::string::npos, "tool call replay");
+    check(normal.find("[TOOL_RESULTS]source[/TOOL_RESULTS]") < normal.find("Later developer instruction."), "late developer order");
+
+    auto compact = body;
+    compact["input"].push_back(json{{"type","compaction_trigger"}});
+    compact["tool_choice"] = "none";
+    auto compact_session = request(opt, compact);
+    check(compact_session.prompt().str().compare(0, normal.size(), normal) == 0, "compaction modified the normal prefix");
+    check(compact_session.prompt().str().substr(normal.size()).find("[INST]You are performing a CONTEXT CHECKPOINT COMPACTION") == 0, "missing compaction tail");
+    check(compact_session.grammar().empty(), "compaction must not enable a tool grammar");
+    auto compact_auto = compact;
+    compact_auto.erase("tool_choice");
+    auto compact_auto_session = request(opt, compact_auto);
+    check(compact_auto_session.prompt().str() == compact_session.prompt().str(), "compaction tool_choice mutated history");
+    check(compact_auto_session.grammar().empty(), "auto compaction must not enable tool grammar");
+    auto summary = compact_session.finish(common_chat_input("[THINK]internal[/THINK]Handoff."));
+    check(summary.content == "Handoff." && summary.reasoning_content == "internal" && summary.tool_calls.empty(), "compaction parse");
+
+    auto discovered = body;
+    discovered["input"].push_back(json::parse(R"({"type":"tool_search_call","call_id":"search1","execution":"client","arguments":{"query":"calendar"}})"));
+    discovered["input"].push_back(json::parse(R"({"type":"tool_search_output","call_id":"search1","execution":"client","tools":[{"type":"function","name":"calendar_event","description":"Create event","parameters":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}}]})"));
+    auto deferred = request(opt, discovered);
+    const auto prompt = deferred.prompt().str();
+    const auto end_tools = prompt.find("[/AVAILABLE_TOOLS]");
+    check(end_tools != std::string::npos && prompt.substr(0,end_tools).find("calendar_event") == std::string::npos, "deferred tool leaked into static prefix");
+    check(prompt.find("calendar_event", end_tools) != std::string::npos, "deferred schema absent from chronological output");
+    check(deferred.grammar().find("calendar_event") != std::string::npos, "deferred tool unavailable in grammar");
+    const std::string wire = R"([THINK]call[/THINK][TOOL_CALLS]calendar_event[ARGS]{"title":"Lunch"})";
+    for (size_t i = 0; i < wire.size(); i += 3) {
+        deferred.feed(common_chat_input(wire.substr(i, 3)));
+    }
+    const auto parsed = deferred.finish();
+    check(parsed.tool_calls.size() == 1 && parsed.tool_calls[0].name == "calendar_event", "deferred streaming tool parse");
+    check(json::parse(parsed.tool_calls[0].arguments).at("title") == "Lunch", "argument roundtrip");
+
+    auto patch_session = request(opt, body);
+    const std::string patch_wire = R"([TOOL_CALLS]apply_patch[ARGS]{"input":"*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch"})";
+    const auto patch_msg = patch_session.finish(common_chat_input(patch_wire));
+    check(patch_msg.tool_calls.size() == 1 && patch_msg.tool_calls[0].name == "apply_patch", "custom patch parse");
+    check(json::parse(patch_msg.tool_calls[0].arguments).at("input") == "*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch", "patch bytes corrupted");
+    // Required tool parsing must implement the allow-list, not only tool choice mode.
+    auto restricted = body;
+    restricted["tool_choice"] = json::parse(R"({"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"read_file"}]})");
+    const auto restricted_session = request(opt, restricted);
+    check(restricted_session.grammar().find("apply_patch") == std::string::npos, "disallowed tool is in grammar");
+    check(restricted_session.grammar().find("read_file") != std::string::npos, "allowed tool absent");
+    auto patch_required = body;
+    patch_required["tool_choice"] = "required";
+    auto patch_grammar = request(opt, patch_required).grammar();
+    check(accepts(patch_grammar, patch_wire), "valid patch rejected by grammar");
+    check(!accepts(patch_grammar, R"([TOOL_CALLS]apply_patch[ARGS]{"input":"invalid"})"), "invalid patch accepted by grammar");
+
+    // Ordinary NemoChonk template remains untouched and retains native effort behavior.
+    server_chat_params stock{};
+    stock.use_jinja = true;
+    stock.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+    stock.tmpls = common_chat_templates_ptr(common_chat_templates_init(nullptr, read_template("models/templates/mistralai-NemoChonk.jinja")));
+    auto stock_body = body;
+    stock_body["reasoning"]["effort"] = "high";
+    check(request(stock, stock_body).prompt().str().find("CONTEXT CHECKPOINT") == std::string::npos, "stock prompt altered");
+    std::cout << "NemoChonk Codex regression tests passed\n";
+    return 0;
+} catch (const std::exception & e) {
+    std::cerr << "NemoChonk Codex regression: " << e.what() << '\n';
+    return 1;
+}

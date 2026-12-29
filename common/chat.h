@@ -29,6 +29,9 @@ struct autoparser;
 struct common_chat_params;
 struct common_chat_template;
 
+// Opt-in dialect extensions for the local Codex template.
+inline constexpr const char * COMMON_CHAT_NEMOCHONK_CODEX = "llama.cpp:nemochonk-codex";
+
 // Base class for dedicated chat template dialects (see common/parsers).
 struct common_chat_dialect {
     virtual ~common_chat_dialect() = default;
