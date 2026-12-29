@@ -1281,8 +1281,9 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
     }
 
     const int ls = aux32 >> 27 | 1; // (scale * 2 + 1)
-    sumi = ggml_cuda_mul_small(sumi, ls) / 8;           // (sumi * scale + sumi / 2) / 4
-    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
+    // Apply the fractional scale in floating point, preserving the integer dot product.
+    sumi = ggml_cuda_mul_small(sumi, ls);
+    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds) * 0.125f;
     return d * sumi;
 }
 
@@ -1319,8 +1320,9 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
             sumi1 = ggml_cuda_dp4a(grid_h, u1, sumi1);
         }
     }
-    const int sumi = (ggml_cuda_mul_small(sumi0, ls0) + ggml_cuda_mul_small(sumi1, ls1) + (sumi0 + sumi1)/2)/4;
-    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
+    // Keep the fractional scale until after conversion; integer division truncates the dot product.
+    const int sumi = ggml_cuda_mul_small(sumi0, 2*ls0 + 1) + ggml_cuda_mul_small(sumi1, 2*ls1 + 1);
+    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds) * 0.125f;
     return d * sumi;
 }
 
