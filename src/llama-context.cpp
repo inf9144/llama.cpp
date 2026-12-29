@@ -1083,12 +1083,22 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         // in that configuration anyway, so skipping the probe loses nothing.
         const bool multi_stream = n_seqs > 1 && (!cparams.kv_unified || model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41);
 
+        // The probe must also fit the context's ubatch limit. In particular,
+        // experts in non-host CPU buffers require the MoE cache for every graph,
+        // and a fictitious 64-token ubatch may exceed its resident capacity.
+        auto probe = llm_fused_op_kq_derived_probe;
+        probe.n_tokens_per_seq = std::min({probe.n_tokens_per_seq, cparams.n_ctx, cparams.n_ubatch});
+
         if (multi_stream) {
             LLAMA_LOG_INFO("%s: derived kq mask disabled (multi-stream KV cache)\n", func);
             cparams.kq_mask_derived = false;
+        } else if (probe.n_tokens_per_seq <= 8) {
+            // kq_mask_derivable() uses the packed mask for all such batches.
+            LLAMA_LOG_INFO("%s: derived kq mask disabled (ubatch too small)\n", func);
+            cparams.kq_mask_derived = false;
         } else {
             LLAMA_LOG_INFO("%s: resolving derived kq mask support:\n", func);
-            resolve(llm_fused_op_kq_derived_probe, cparams.kq_mask_derived);
+            resolve(probe, cparams.kq_mask_derived);
         }
         cparams.auto_kq_mask_derived = false;
     }
