@@ -412,6 +412,7 @@ extern "C" {
         size_t moe_cache_size; // device cache in bytes for the experts kept in host memory, 0 = disabled [EXPERIMENTAL]
         const size_t * moe_cache_split; // per-device cache sizes in bytes in model device order, size: llama_max_devices(); overrides moe_cache_size, NULL = split moe_cache_size like the layers [EXPERIMENTAL]
         float moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+        size_t moe_cache_host_size; // host RAM tier in bytes between the device cache and the model files, 0 = disabled [EXPERIMENTAL]
 
         // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
         // Linux and macOS only [EXPERIMENTAL]
