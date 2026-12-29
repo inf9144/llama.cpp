@@ -1055,6 +1055,7 @@ struct ggml_rocm_malloc_stage_slot {
     void * data = nullptr;
     size_t capacity = 0;
     cudaEvent_t done = nullptr;
+    cudaStream_t last_stream = {};
     uint64_t submitted = 0;
     bool in_flight = false;
     bool pinned = false;
@@ -1118,6 +1119,27 @@ struct ggml_rocm_malloc_stage_pool {
             }
         }
         return !slot.in_flight;
+    }
+
+    void record_completion(ggml_rocm_malloc_stage_slot & slot, cudaStream_t stream) {
+        CUDA_CHECK(cudaEventRecord(slot.done, stream));
+        slot.last_stream = stream;
+        slot.in_flight = true;
+        slot.submitted = ++submissions;
+    }
+
+    // The MoE upload stream belongs to the pipeline, but the staging pool
+    // belongs to the backend. Detach events before destroying their stream,
+    // including events whose completion has already been observed by acquire.
+    // The caller has drained the stream and stopped its upload worker.
+    void retire_stream(cudaStream_t stream) {
+        for (auto & slot : slots) {
+            if (slot.last_stream != stream) continue;
+            CUDA_CHECK(cudaEventDestroy(slot.done));
+            CUDA_CHECK(cudaEventCreateWithFlags(&slot.done, cudaEventDisableTiming));
+            slot.last_stream = {};
+            slot.in_flight = false;
+        }
     }
 
     void prepare(size_t limit_bytes) {
@@ -1215,9 +1237,7 @@ struct ggml_rocm_malloc_stage_pool {
             GGML_ASSERT(!slot.in_flight && slot.capacity >= n);
             std::memcpy(slot.data, (const char *) src + offset, n);
             CUDA_CHECK(cudaMemcpyAsync((char *) dst + offset, slot.data, n, cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaEventRecord(slot.done, stream));
-            slot.in_flight = true;
-            slot.submitted = ++submissions;
+            record_completion(slot, stream);
             offset += n;
         }
     }
@@ -1258,9 +1278,7 @@ struct ggml_rocm_malloc_stage_pool {
             end = ranges[i].offset + ranges[i].size;
         }
         CUDA_CHECK(cudaMemcpyAsync(scratch->data, host, packed_bytes, cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaEventRecord(slot.done, stream));
-        slot.in_flight = true;
-        slot.submitted = ++submissions;
+        record_completion(slot, stream);
 
         constexpr unsigned threads = 256;
         const unsigned blocks = std::min<size_t>(32, (max_range + threads*alignment - 1)/(threads*alignment));
@@ -1333,9 +1351,7 @@ struct ggml_rocm_malloc_stage_pool {
                 }
             }
             // One event protects every disjoint source range in this slot.
-            CUDA_CHECK(cudaEventRecord(slot.done, stream));
-            slot.in_flight = true;
-            slot.submitted = ++submissions;
+            record_completion(slot, stream);
         }
     }
 };
@@ -2779,6 +2795,12 @@ void ggml_cuda_moe_prepare_stage_pool(ggml_backend_cuda_context & ctx) {
     std::lock_guard<std::mutex> lock(ctx.rocm_malloc_stage_pool_mutex);
     if (!ctx.rocm_malloc_stage_pool) ctx.rocm_malloc_stage_pool = new ggml_rocm_malloc_stage_pool;
     ctx.rocm_malloc_stage_pool->prepare(config.limit);
+}
+
+void ggml_cuda_moe_retire_stage_stream(ggml_backend_cuda_context & ctx, cudaStream_t stream) {
+    GGML_ASSERT(stream);
+    std::lock_guard<std::mutex> lock(ctx.rocm_malloc_stage_pool_mutex);
+    if (ctx.rocm_malloc_stage_pool) ctx.rocm_malloc_stage_pool->retire_stream(stream);
 }
 
 void ggml_cuda_set_tensor_async_stream(ggml_backend_cuda_context & ctx, ggml_tensor * tensor,

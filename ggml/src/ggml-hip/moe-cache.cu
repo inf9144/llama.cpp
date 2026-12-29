@@ -79,7 +79,10 @@ struct service {
             if (ready[i]) CUDA_CHECK(cudaEventDestroy(ready[i]));
             if (consumed[i]) CUDA_CHECK(cudaEventDestroy(consumed[i]));
         }
-        if (upload) CUDA_CHECK(cudaStreamDestroy(upload));
+        if (upload) {
+            ggml_cuda_moe_retire_stage_stream(ctx, upload);
+            CUDA_CHECK(cudaStreamDestroy(upload));
+        }
     }
 
     void begin() {

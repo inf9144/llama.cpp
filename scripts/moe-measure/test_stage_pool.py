@@ -28,7 +28,7 @@ class StagePoolTests(unittest.TestCase):
 #define GGML_LOG_WARN(...) ((void) 0)
 #define CUDA_CHECK(x) assert((x) == 0)
 using cudaStream_t = int;
-struct event { int stream = 0; size_t through = 0; };
+struct event { int stream = -1; size_t through = 0; };
 using cudaEvent_t = event *;
 using hipError_t = int;
 constexpr int hipSuccess=0, hipErrorNotReady=1, hipHostMallocDefault=0;
@@ -36,14 +36,15 @@ constexpr int cudaEventDisableTiming=0, cudaMemcpyHostToDevice=0;
 std::vector<std::function<void()>> queues[2];
 size_t completed[2] = {}, records = 0, queries = 0, synchronizes = 0, pin_attempts = 0, frees = 0;
 bool fail_pin = false, graph_waiting = false;
+bool stream_alive[2] = {true, true};
 void run(int stream, size_t through) { while (completed[stream] < through) queues[stream][completed[stream]++](); }
 int hipHostMalloc(void ** p, size_t n, int) { assert(!graph_waiting); ++pin_attempts; if (fail_pin) return 2; *p = std::malloc(n); assert(*p); return 0; }
 int cudaFreeHost(void * p) { assert(!graph_waiting && "hipHostFree would wait for the blocked graph"); ++frees; std::free(p); return 0; }
 int cudaEventCreateWithFlags(event ** p, int) { *p = new event; return 0; }
-int cudaEventDestroy(event * p) { assert(completed[p->stream] >= p->through); delete p; return 0; }
-int hipEventQuery(event * p) { ++queries; return completed[p->stream] >= p->through ? 0 : 1; }
-int cudaEventSynchronize(event * p) { ++synchronizes; run(p->stream, p->through); return 0; }
-int cudaEventRecord(event * p, int stream) { ++records; p->stream = stream; p->through = queues[stream].size(); return 0; }
+int cudaEventDestroy(event * p) { assert(p->stream == -1 || (stream_alive[p->stream] && completed[p->stream] >= p->through)); delete p; return 0; }
+int hipEventQuery(event * p) { assert(p->stream >= 0 && stream_alive[p->stream]); ++queries; return completed[p->stream] >= p->through ? 0 : 1; }
+int cudaEventSynchronize(event * p) { assert(p->stream >= 0 && stream_alive[p->stream]); ++synchronizes; run(p->stream, p->through); return 0; }
+int cudaEventRecord(event * p, int stream) { assert(stream_alive[stream] && (p->stream == -1 || stream_alive[p->stream])); ++records; p->stream = stream; p->through = queues[stream].size(); return 0; }
 int cudaMemcpyAsync(void * dst, const void * src, size_t n, int, int stream) {
     queues[stream].push_back([=] { std::memcpy(dst, src, n); }); return 0;
 }
@@ -205,6 +206,33 @@ int main() {
         assert(std::all_of(output.begin(),output.end(),[](unsigned char x){return x==3;}));
         pool.copy_batch(1, nullptr, 0, cfg);
         assert(records == before + 1);
+    }
+    {
+        // A pipeline can destroy its upload stream while the backend pool
+        // lives on. Both observed and unobserved completions must be detached.
+        ggml_rocm_malloc_stage_pool pool;
+        ggml_rocm_malloc_stage_config cfg{true, limit, ""};
+        std::vector<unsigned char> input(4096, 19), output(5*4096, 0);
+        ggml_tensor tensor = {}; tensor.data = output.data();
+        pool.copy(1, output.data(), input.data(), 4096, limit);
+        const ggml_moe_upload upload{&tensor, input.data(), 4096, 4096};
+        pool.copy_batch(1, &upload, 1, cfg);
+        pool.copy(0, output.data() + 8192, input.data(), 4096, limit);
+        run(1, queues[1].size());
+        assert(pool.completed(pool.slots[0]));
+        const size_t reserved = pool.reserved_bytes, pins = pin_attempts, waits = synchronizes;
+        pool.retire_stream(1);
+        assert(pool.reserved_bytes == reserved && pin_attempts == pins && synchronizes == waits);
+        assert(!pool.slots[0].in_flight && pool.slots[0].done->stream == -1);
+        assert(!pool.slots[1].in_flight && pool.slots[1].done->stream == -1);
+        assert(pool.slots[2].in_flight && pool.slots[2].done->stream == 0);
+        stream_alive[1] = false;
+        pool.copy(0, output.data() + 12288, input.data(), 4096, limit);
+        pool.copy(0, output.data() + 16384, input.data(), 4096, limit);
+        run(0, queues[0].size());
+        assert(std::all_of(output.begin(), output.end(), [](unsigned char x){return x==19;}));
+        assert(pool.reserved_bytes == reserved && pin_attempts == pins);
+        stream_alive[1] = true;
     }
     puts("Production stage pool: no frees under graph waits, deferred copies, bounded reuse, mixed filters, pin fallback, oversized ranges, two streams, guards and event batching passed");
 }
