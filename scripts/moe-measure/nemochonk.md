@@ -233,3 +233,58 @@ without validation. Tracing itself introduces overhead, so compare normal
 unprofiled timings for speed acceptance. The initial profile will inform
 which indexer/Top-K, masked attention, recurrent and MoE kernels to
 optimize; actual 450k behavior must be verified separately as needed.
+
+### Backend-local indexer / sparse-attention crossover (2026-12-30)
+
+The 500k allocation / 16,384-token rocprofv3 handoff (131530-28108) shows
+10.28 s MMQ, 8.30 s CPU-to-XTX copies, 0.97 s flash attention,
+0.163 s indexer, 0.102 s radix top-k and 0.013 s top-k mask in the cold
+request (summed GPU durations, not additive wall time). Attention grows
+roughly 5x between the first and last ~4k tokens. Measure the long-context
+operators directly before spending time filling another 450k context.
+
+The experimental backend-local internal op keeps the exact upstream
+indexer and top-k arithmetic. On ROCm it executes the score tiles and
+top-k on the same stream into a single I32 result, with private score
+scratch included in the allocator's result size. This is a node-level
+fusion, not a single fused GPU kernel. It avoids cross-node score views
+and concat lifetimes. Top-k's existing internal scratch pool still applies.
+Only NemoChonk, Q8_0 indexer keys, single stream, 128D x 4, top-k 2048,
+query width larger than the opted-in tile are eligible. No default change.
+
+Run the model-free crossover first, on both GPUs (no HF download or server
+startup, no context fill; builds only the existing test target):
+
+```bash
+python3 scripts/moe-measure/nemochonk_kernels.py
+```
+
+It tests exact selected-cell sets (including ties and padding), allocator
+reserve-only 500224 x 128/1024, plus 16384/131072/500224 KV cells x 1/4/128
+queries plus one 500224 x 1024 case, using Nemo's actual 256D, 16:1 Q8_0 attention. It alternates warm
+baseline/candidate graph timings. The sparse FA candidate uses **host-prepared
+sorted/valid indices from the exact same top-k selection** in this test:
+its speed is the optimistic attention-only bound, **not** end-to-end sparse
+selection speed. Dense timings include top-k mask construction; sparse
+timings do not include compact-filter/sort. NMSE and maximum absolute error
+are logged; a sparse tolerance failure is recorded and disqualifies that
+shape, without aborting the rest of the matrix. Sparse FA is not enabled
+in the production model by this change.
+
+Only after reviewing the crossover and the exact ROCm regression, an
+optional full-model A/B (same memory setup as the previous baseline):
+
+```bash
+python3 scripts/moe-measure/nemochonk_ab.py --phase quick --quant IQ3_XXS \
+  --placement cache --short-context 500000 --prompt-tokens 32768 \
+  --case mtp3 --tensor-split 58,42 --cpu-moe-layers 12 --cache-mib 2048,0 \
+  --ubatch 128 --draft-ubatch 128 --indexer-backend-tiles 0,32 \
+  --compaction-smoke --offline
+```
+
+This switch uses the separately labelled backend-local candidate
+(`LLAMA_NEMO_INDEXER_BACKEND_TILE`); the older graph-level tiling remains
+available for comparison through `--indexer-tiles`. Keep both disabled by
+default until the full model verifies correctness, peak VRAM/GTT, speed
+and compaction equivalence. CPU oracle and synthetic short-visible-cell
+attention parity passed locally; HIP compilation/testing requires hardware.

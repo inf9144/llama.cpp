@@ -2,6 +2,8 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-nemochonk-indexer.h"
+#include <cstring>
+#include <atomic>
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
@@ -368,6 +370,31 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
 
     auto * mask = attn->self_attn_mask.raw;
     mask = mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16);
+    const int64_t backend_tile = llama_nemochonk_indexer_backend_tile();
+    if (backend_tile > 0 && tokens > backend_tile && !cparams.training &&
+            dim == 128 && heads == 4 && streams == 1 && keys->type == GGML_TYPE_Q8_0 &&
+            hparams.indexer_top_k == 2048) {
+        auto * dev = model.dev_layer(il);
+        auto * key_storage = keys;
+        while (key_storage->view_src) {
+            key_storage = key_storage->view_src;
+        }
+        if (dev && key_storage->buffer &&
+                ggml_backend_dev_supports_buft(dev, ggml_backend_buffer_get_type(key_storage->buffer)) &&
+                std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0) {
+            auto * indices = llama_nemochonk_indexer_top_k_backend(ctx0, q, keys, weights, mask,
+                    hparams.indexer_top_k, backend_tile);
+            if (ggml_backend_dev_supports_op(dev, indices)) {
+                static std::atomic<uint64_t> logged{0};
+                if (il >= 0 && il < 64 && !(logged.fetch_or(uint64_t(1) << il) & (uint64_t(1) << il))) {
+                    LLAMA_LOG_INFO("%s: NemoChonk backend-local indexer layer %d on %s, query tile %lld\n",
+                            __func__, il, ggml_backend_dev_name(dev), (long long)backend_tile);
+                }
+                cb(indices, "indexer_top_k_backend_tiled", il);
+                return indices;
+            }
+        }
+    }
     const int64_t tile = llama_nemochonk_indexer_tile();
     if (tile > 0 && tokens > tile && !cparams.training &&
             dim == 128 && heads == 4) {

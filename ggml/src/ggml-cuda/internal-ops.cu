@@ -2,6 +2,7 @@
 #include "common-launch.cuh"
 #include "internal-ops.cuh"
 #include "top-k-mask.cuh"
+#include "lightning-indexer.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -1325,6 +1326,9 @@ struct ggml_cuda_internal_op {
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
+#ifdef GGML_USE_HIP
+    { "ggml_internal_nemo_indexer_top_k", ggml_cuda_nemo_indexer_top_k_supported, ggml_cuda_nemo_indexer_top_k },
+#endif
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },

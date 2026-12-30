@@ -12557,6 +12557,48 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+// CPU oracle/fallback for the backend-local Nemo indexer. Keep the same
+// per-key dot, ReLU, weight and mask operations and TOP_K comparator. One
+// score row per worker avoids ever allocating the full score matrix on CPU.
+static void ggml_compute_forward_nemo_indexer_top_k(
+        const ggml_compute_params * params, ggml_tensor * dst) {
+    const auto * q = dst->src[0];
+    const auto * k = dst->src[1];
+    const auto * w = dst->src[2];
+    const auto * m = dst->src[3];
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && q->ne[3] == 1 && k->type == GGML_TYPE_Q8_0);
+    const int64_t n_kv = k->ne[2];
+    const int64_t n_embd = q->ne[0];
+    const int64_t n_head = q->ne[1];
+    const auto k_to_float = ggml_get_type_traits(k->type)->to_float;
+    GGML_ASSERT(k_to_float);
+    std::vector<float> key(n_embd), score(n_kv);
+    std::vector<int32_t> ids(n_kv);
+    for (int64_t t = params->ith; t < q->ne[2]; t += params->nth) {
+        const float * weights = (const float *) ((const char *) w->data + t*w->nb[1]);
+        const ggml_fp16_t * mask = (const ggml_fp16_t *) ((const char *) m->data + t*m->nb[1]);
+        for (int64_t ik = 0; ik < n_kv; ++ik) {
+            k_to_float((const char *) k->data + ik*k->nb[2], key.data(), n_embd);
+            float value = 0.0f;
+            for (int64_t h = 0; h < n_head; ++h) {
+                const float * query = (const float *) ((const char *) q->data + h*q->nb[1] + t*q->nb[2]);
+                float qk = 0.0f;
+                ggml_vec_dot_f32(n_embd, &qk, 0, query, 0, key.data(), 0, 1);
+                value += MAX(qk, 0.0f)*weights[h];
+            }
+            score[ik] = value + GGML_CPU_FP16_TO_FP32(mask[ik]);
+            ids[ik] = ik;
+        }
+        // CPU TOP_K has the same comparator (ties intentionally unspecified).
+        std::partial_sort(ids.begin(), ids.begin() + dst->ne[0], ids.end(), cmp_top_k{score.data()});
+        auto * out = (int32_t *) ((char *) dst->data + t*dst->nb[1]);
+        std::copy(ids.begin(), ids.begin() + dst->ne[0], out);
+        if (dst->ne[0] > 1) {
+            std::swap(out[0], out[1]);
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -12565,6 +12607,7 @@ static const struct {
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_nemo_indexer_top_k", ggml_compute_forward_nemo_indexer_top_k },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

@@ -1824,6 +1824,9 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
     if (tensor->op == GGML_OP_FLASH_ATTN_SPARSE) {
         size = ggml_cuda_flash_attn_sparse_get_alloc_size(tensor);
     }
+    if (const char * id = ggml_internal_op_id(tensor); id && strcmp(id, "ggml_internal_nemo_indexer_top_k") == 0) {
+        size = ggml_cuda_nemo_indexer_top_k_alloc_size(tensor);
+    }
 #endif
     int64_t ne0 = tensor->ne[0];
 

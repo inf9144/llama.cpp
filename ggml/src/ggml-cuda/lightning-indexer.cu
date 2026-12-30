@@ -3,9 +3,12 @@
 #include "common-reduce.cuh"
 #include "common-math.cuh"
 #include "lightning-indexer.cuh"
+#include "top-k.cuh"
 #include "fattn-vec-quant.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
+
+#include <algorithm>
 
 // tokens scored per block by the tile kernel
 #define LIGHTNING_INDEXER_TILE_TOKENS 8
@@ -769,3 +772,89 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
             return false;
     }
 }
+
+#ifdef GGML_USE_HIP
+bool ggml_cuda_nemo_indexer_top_k_supported(const ggml_tensor * dst) {
+    const auto * q = dst->src[0];
+    const auto * k = dst->src[1];
+    const auto * w = dst->src[2];
+    const auto * m = dst->src[3];
+    const int tile = dst->op_params[GGML_INTERNAL_OP_PARAMS];
+    return q && k && w && m && dst->type == GGML_TYPE_I32 && ggml_is_contiguous(dst) &&
+        (tile == 16 || tile == 32 || tile == 64 || tile == 128) &&
+        q->type == GGML_TYPE_F32 && q->ne[0] == 128 && q->ne[1] == 4 &&
+        q->ne[2] > tile && q->ne[2] <= 1024 && q->ne[3] == 1 &&
+        k->type == GGML_TYPE_Q8_0 && k->ne[0] == 128 && k->ne[1] == 1 && k->ne[3] == 1 &&
+        k->ne[2] > 2048 && k->ne[2] <= INT32_MAX &&
+        w->type == GGML_TYPE_F32 && w->ne[0] == 4 && w->ne[1] == q->ne[2] &&
+        w->ne[2] == 1 && w->ne[3] == 1 &&
+        m->type == GGML_TYPE_F16 && m->ne[0] == k->ne[2] && m->ne[1] == q->ne[2] &&
+        m->ne[2] == 1 && m->ne[3] == 1 &&
+        dst->ne[0] == 2048 && dst->ne[1] == q->ne[2] && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+        ggml_cuda_lightning_indexer_supported(0, dst) &&
+        q->nb[0] == sizeof(float) && k->nb[0] == ggml_type_size(k->type) &&
+        w->nb[0] == sizeof(float) && m->nb[0] == sizeof(ggml_fp16_t);
+}
+
+size_t ggml_cuda_nemo_indexer_top_k_alloc_size(const ggml_tensor * dst) {
+    GGML_ASSERT(ggml_cuda_nemo_indexer_top_k_supported(dst));
+    const size_t tile = dst->op_params[GGML_INTERNAL_OP_PARAMS];
+    const size_t scratch = size_t(dst->src[1]->ne[2])*tile*sizeof(float);
+    const size_t output = GGML_PAD(ggml_nbytes(dst), 128);
+    GGML_ASSERT(scratch <= SIZE_MAX - output);
+    return output + scratch;
+}
+
+void ggml_cuda_nemo_indexer_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_cuda_nemo_indexer_top_k_supported(dst));
+    const auto * q = dst->src[0];
+    const auto * k = dst->src[1];
+    const auto * w = dst->src[2];
+    const auto * m = dst->src[3];
+    const int64_t tile = dst->op_params[GGML_INTERNAL_OP_PARAMS];
+    const int64_t tokens = q->ne[2];
+    auto * scratch = (char *) dst->data + GGML_PAD(ggml_nbytes(dst), 128);
+
+    // All operations are issued in the same stream. The scratch belongs to
+    // this graph node and is reused only after the previous top-k has read it.
+    // Avoid a short tail that would switch the upstream indexer to its
+    // different (vector) scoring kernel.
+    for (int64_t start = 0; start < tokens; ) {
+        int64_t count = std::min(tile, tokens - start);
+        if (tokens - start > tile && tokens - start - tile < 8) {
+            count -= 8;
+        }
+        ggml_tensor qt = *q;
+        ggml_tensor wt = *w;
+        ggml_tensor mt = *m;
+        qt.ne[2] = count;
+        wt.ne[1] = mt.ne[1] = count;
+        qt.data = (char *) q->data + start*q->nb[2];
+        wt.data = (char *) w->data + start*w->nb[1];
+        mt.data = (char *) m->data + start*m->nb[1];
+
+        ggml_tensor score = {};
+        score.type = GGML_TYPE_F32;
+        score.ne[0] = k->ne[2];
+        score.ne[1] = count;
+        score.ne[2] = score.ne[3] = 1;
+        score.nb[0] = sizeof(float);
+        score.nb[1] = score.ne[0]*score.nb[0];
+        score.nb[2] = score.nb[3] = count*score.nb[1];
+        score.src[0] = &qt;
+        score.src[1] = dst->src[1];
+        score.src[2] = &wt;
+        score.src[3] = &mt;
+        score.data = scratch;
+        ggml_cuda_lightning_indexer(ctx, &score);
+
+        ggml_tensor out = *dst;
+        out.ne[1] = count;
+        out.nb[2] = out.nb[3] = count*out.nb[1];
+        out.src[0] = &score;
+        out.data = (char *) dst->data + start*dst->nb[1];
+        ggml_cuda_op_top_k(ctx, &out);
+        start += count;
+    }
+}
+#endif

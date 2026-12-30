@@ -59,3 +59,39 @@ inline ggml_tensor * llama_nemochonk_indexer_top_k_tiled(
     }
     return indices;
 }
+
+// Backend-local fusion: the score tile is private scratch belonging to this
+// node. No score views/concat nodes can extend its lifetime across graph splits.
+// Only enabled for the single-stream NemoChonk shape, on a supporting ROCm device.
+inline int64_t llama_nemochonk_indexer_backend_tile() {
+    static const int64_t tile = []() -> int64_t {
+        const char * value = std::getenv("LLAMA_NEMO_INDEXER_BACKEND_TILE");
+        if (!value) {
+            return 0;
+        }
+        char * end = nullptr;
+        const long n = std::strtol(value, &end, 10);
+        return end != value && *end == '\0' && (n == 16 || n == 32 || n == 64 || n == 128) ? n : 0;
+    }();
+    return tile;
+}
+
+inline ggml_tensor * llama_nemochonk_indexer_top_k_backend(
+        ggml_context * ctx, ggml_tensor * q, ggml_tensor * keys,
+        ggml_tensor * weights, ggml_tensor * mask, int64_t top_k, int64_t tile) {
+    GGML_ASSERT(tile == 16 || tile == 32 || tile == 64 || tile == 128);
+    GGML_ASSERT(q->ne[0] == 128 && q->ne[1] == 4 && q->ne[3] == 1);
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && keys->type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(weights->type == GGML_TYPE_F32 && mask->type == GGML_TYPE_F16);
+    GGML_ASSERT(keys->ne[0] == q->ne[0] && keys->ne[1] == 1 && keys->ne[3] == 1);
+    GGML_ASSERT(mask->ne[0] == keys->ne[2] && mask->ne[1] == q->ne[2] &&
+                mask->ne[2] == 1 && mask->ne[3] == 1);
+    GGML_ASSERT(weights->ne[0] == q->ne[1] && weights->ne[1] == q->ne[2] &&
+                weights->ne[2] == 1 && weights->ne[3] == 1);
+    GGML_ASSERT(top_k == 2048 && keys->ne[2] > top_k && q->ne[2] > tile);
+    ggml_tensor * args[] = { q, keys, weights, mask };
+    auto * ids = ggml_custom_4d(ctx, GGML_TYPE_I32, top_k, q->ne[2], 1, 1, args, 4,
+            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_nemo_indexer_top_k"));
+    ids->op_params[GGML_INTERNAL_OP_PARAMS] = (int32_t) tile;
+    return ids;
+}

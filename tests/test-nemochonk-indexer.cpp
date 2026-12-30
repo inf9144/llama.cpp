@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -23,8 +24,8 @@ struct indexer_graph {
     ggml_tensor * ids;
 
     indexer_graph(ggml_backend_t backend, ggml_tensor * q, ggml_tensor * keys,
-            ggml_tensor * w, ggml_tensor * mask, int64_t k, int64_t tile, bool build_mask = false) {
-        ids = tile ? llama_nemochonk_indexer_top_k_tiled(ctx.get(), q, keys, w, mask, k, tile) :
+            ggml_tensor * w, ggml_tensor * mask, int64_t k, int64_t tile, bool build_mask = false, bool backend_tile = false) {
+        ids = backend_tile ? llama_nemochonk_indexer_top_k_backend(ctx.get(), q, keys, w, mask, k, tile) : tile ? llama_nemochonk_indexer_top_k_tiled(ctx.get(), q, keys, w, mask, k, tile) :
             ggml_top_k(ctx.get(), ggml_lightning_indexer(ctx.get(), q, keys, w, mask), k);
         graph = ggml_new_graph_custom(ctx.get(), 512, false);
         ggml_tensor * out = ids;
@@ -113,6 +114,18 @@ static void check_case(ggml_backend_t backend, ggml_type key_type, int64_t n_kv,
             GGML_ABORT("tiled indexer changed the selected cells");
         }
     }
+    if (key_type == GGML_TYPE_Q8_0 && streams == 1) {
+        for (const int64_t tile : {16, 32, 64, 128}) {
+            if (tokens <= tile) {
+                continue;
+            }
+            indexer_graph fused(backend, q, keys, w, mask, top_k, tile, false, true);
+            GGML_ASSERT(ggml_backend_supports_op(backend, fused.ids));
+            GGML_ASSERT(expected == evaluate(backend, fused));
+            printf("PASS backend-local kv=%lld tokens=%lld tile=%lld ties=%d\n",
+                    (long long)n_kv, (long long)tokens, (long long)tile, ties);
+        }
+    }
     printf("PASS %s kv=%lld tokens=%lld streams=%lld mask_streams=%lld ties=%d\n",
             ggml_type_name(key_type), (long long)n_kv, (long long)tokens, (long long)streams, (long long)mask_streams, ties);
 }
@@ -128,9 +141,9 @@ static void check_reserve(ggml_backend_t backend, int64_t tokens) {
         ggml_set_input(t);
     }
     for (bool with_mask : {false, true}) {
-        size_t bytes[2] = {};
-        for (int i = 0; i < 2; ++i) {
-            indexer_graph b(backend, q, keys, w, mask, 2048, i ? 32 : 0, with_mask);
+        size_t bytes[3] = {};
+        for (int i = 0; i < 3; ++i) {
+            indexer_graph b(backend, q, keys, w, mask, 2048, i ? 32 : 0, with_mask, i == 2);
             ggml_gallocr_reserve_n_size(b.alloc.get(), b.graph, nullptr, nullptr, &bytes[i]);
             if (i) {
                 for (int j = 0; j < ggml_graph_n_nodes(b.graph); ++j) {
@@ -145,16 +158,210 @@ static void check_reserve(ggml_backend_t backend, int64_t tokens) {
                 (long long)n_kv, (long long)tokens, with_mask, bytes[0]/1048576.0,
                 bytes[1]/1048576.0, ((double)bytes[0] - bytes[1])/1048576.0);
         GGML_ASSERT(bytes[1] < bytes[0]);
+        printf("reserve-only backend-local kv=%lld tokens=%lld mask=%d: %.2f MiB (includes inputs), saved=%.2f MiB\n",
+                (long long)n_kv, (long long)tokens, with_mask, bytes[2]/1048576.0,
+                ((double)bytes[0] - bytes[2])/1048576.0);
+        GGML_ASSERT(bytes[2] < bytes[0]);
     }
+}
+
+static double median_us(std::vector<double> samples) {
+    std::sort(samples.begin(), samples.end());
+    return samples[samples.size()/2];
+}
+
+static double sample_us(ggml_backend_t backend, ggml_cgraph * graph) {
+    const auto start = std::chrono::steady_clock::now();
+    GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(backend);
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+}
+
+// Alternate paths after graph warmup. Keep timing free of host transfers and
+// separate from numerical validation, which reads the results afterwards.
+static std::pair<double, double> compare_us(ggml_backend_t backend, ggml_cgraph * left,
+        ggml_cgraph * right = nullptr) {
+    for (int i = 0; i < 2; ++i) {
+        sample_us(backend, left);
+        if (right) {
+            sample_us(backend, right);
+        }
+    }
+    std::vector<double> a, b;
+    for (int i = 0; i < 5; ++i) {
+        if (right && i % 2) {
+            b.push_back(sample_us(backend, right));
+        }
+        a.push_back(sample_us(backend, left));
+        if (right && i % 2 == 0) {
+            b.push_back(sample_us(backend, right));
+        }
+    }
+    return {median_us(a), right ? median_us(b) : 0.0};
+}
+
+// Large KV fixtures are filled in row chunks. This avoids holding an extra
+// full-precision 500k x 256 array in host RAM during test data generation.
+static void set_random_chunked(ggml_tensor * t, uint32_t seed) {
+    constexpr int64_t chunk_rows = 4096;
+    std::vector<float> data(chunk_rows*t->ne[0]);
+    std::vector<uint8_t> quant(chunk_rows*ggml_row_size(t->type, t->ne[0]));
+    for (int64_t start = 0; start < ggml_nrows(t); start += chunk_rows) {
+        const int64_t count = std::min(chunk_rows, ggml_nrows(t) - start);
+        for (int64_t i = 0; i < count*t->ne[0]; ++i) {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            data[i] = float(seed & 0x00ffffff)*(2.0f/16777216.0f) - 1.0f;
+        }
+        size_t bytes = count*ggml_row_size(t->type, t->ne[0]);
+        if (t->type == GGML_TYPE_F32) {
+            ggml_backend_tensor_set(t, data.data(), start*t->nb[1], bytes);
+        } else {
+            // Tensors in this fixture are contiguous (one row stride).
+            GGML_ASSERT(bytes == ggml_quantize_chunk(t->type, data.data(), quant.data(), 0, count, t->ne[0], nullptr));
+            ggml_backend_tensor_set(t, quant.data(), start*t->nb[1], bytes);
+        }
+    }
+}
+
+struct attention_graph {
+    ggml_context_ptr ctx = make_context();
+    ggml_gallocr_ptr alloc;
+    ggml_cgraph * graph;
+    ggml_tensor * out;
+    ggml_tensor * mask = nullptr;
+
+    attention_graph(ggml_backend_t backend, ggml_tensor * q, ggml_tensor * k,
+            ggml_tensor * v, ggml_tensor * raw_mask, ggml_tensor * indices, bool sparse) {
+        // Distinct first node per graph to avoid sharing the HIP graph-cache key.
+        GGML_ASSERT(q->view_src);
+        q = ggml_view_4d(ctx.get(), q->view_src, q->ne[0], q->ne[1], q->ne[2], q->ne[3],
+                q->nb[1], q->nb[2], q->nb[3], q->view_offs);
+        if (sparse) {
+            out = ggml_flash_attn_sparse(ctx.get(), q, k, v, indices, 1.0f/16.0f);
+        } else {
+            mask = ggml_top_k_mask(ctx.get(), raw_mask, indices, nullptr, nullptr, nullptr);
+            out = ggml_flash_attn_ext(ctx.get(), q, k, v, mask, 1.0f/16.0f, 0.0f, 0.0f);
+            ggml_prec_set_acc(out, GGML_PREC_F32);
+        }
+        graph = ggml_new_graph_custom(ctx.get(), 64, false);
+        ggml_build_forward_expand(graph, out);
+        alloc.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)));
+    }
+};
+
+static void bench_case(ggml_backend_t backend, int64_t kv, int64_t width, bool short_visible = false) {
+    auto inputs = make_context();
+    auto * iq = ggml_new_tensor_4d(inputs.get(), GGML_TYPE_F32, 128, 4, width, 1);
+    auto * ik = ggml_new_tensor_4d(inputs.get(), GGML_TYPE_Q8_0, 128, 1, kv, 1);
+    auto * w = ggml_new_tensor_2d(inputs.get(), GGML_TYPE_F32, 4, width);
+    auto * mask = ggml_new_tensor_2d(inputs.get(), GGML_TYPE_F16, kv, width);
+    auto * qr = ggml_new_tensor_4d(inputs.get(), GGML_TYPE_F32, 256, 16, width, 1);
+    auto * kr = ggml_new_tensor_4d(inputs.get(), GGML_TYPE_Q8_0, 256, 1, kv, 1);
+    auto * vr = ggml_dup_tensor(inputs.get(), kr);
+    auto * raw_ids = ggml_new_tensor_2d(inputs.get(), GGML_TYPE_I32, 2048, width);
+    auto * sparse_ids = ggml_dup_tensor(inputs.get(), raw_ids);
+    auto * q = ggml_permute(inputs.get(), qr, 0, 2, 1, 3);
+    auto * k = ggml_permute(inputs.get(), kr, 0, 2, 1, 3);
+    auto * v = ggml_permute(inputs.get(), vr, 0, 2, 1, 3);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(inputs.get(), backend));
+    GGML_ASSERT(buf);
+    uint32_t seed = 0x4e454d4f;
+    for (auto * t : {iq, ik, w, qr, kr, vr}) {
+        set_random_chunked(t, seed++);
+    }
+    std::vector<ggml_fp16_t> m(kv*width);
+    for (int64_t t = 0; t < width; ++t) {
+        int64_t limit = short_visible ? 1200 + t : kv - width + t + 1;
+        for (int64_t i = 0; i < kv; ++i) {
+            // Future/padded cells and holes; only original mask visibility counts.
+            m[t*kv + i] = ggml_fp32_to_fp16(i < limit && i % 127 != 0 ? 0.0f : -INFINITY);
+        }
+    }
+    ggml_backend_tensor_set(mask, m.data(), 0, ggml_nbytes(mask));
+    indexer_graph base(backend, iq, ik, w, mask, 2048, 0);
+    const auto ids = evaluate(backend, base);
+    if (width > 32) {
+        indexer_graph fused(backend, iq, ik, w, mask, 2048, 32, false, true);
+        GGML_ASSERT(ggml_backend_supports_op(backend, fused.ids));
+        GGML_ASSERT(ids == evaluate(backend, fused));
+        const auto times = compare_us(backend, base.graph, fused.graph);
+        GGML_ASSERT(ids == evaluate(backend, fused));
+        printf("INDEXER kv=%lld width=%lld base_us=%.3f backend32_us=%.3f speedup=%.3f base_mib=%.2f backend32_mib=%.2f exact=1\n",
+                (long long)kv, (long long)width, times.first, times.second, times.first/times.second,
+                ggml_gallocr_get_buffer_size(base.alloc.get(), 0)/1048576.0,
+                ggml_gallocr_get_buffer_size(fused.alloc.get(), 0)/1048576.0);
+    } else {
+        const auto times = compare_us(backend, base.graph);
+        printf("INDEXER kv=%lld width=%lld base_us=%.3f base_mib=%.2f (decode/verify; no tiling)\n",
+                (long long)kv, (long long)width, times.first, ggml_gallocr_get_buffer_size(base.alloc.get(), 0)/1048576.0);
+    }
+
+    // Same selected cells in both paths. For this crossover test, build the
+    // sorted, filtered compact indices on the host. Timings deliberately do
+    // NOT include this conversion: sparse is an optimistic kernel-only bound.
+    // No production path is enabled by this benchmark.
+    std::vector<int32_t> compact = ids;
+    int64_t invalid = 0;
+    for (int64_t t = 0; t < width; ++t) {
+        for (int64_t i = 0; i < 2048; ++i) {
+            auto & id = compact[t*2048 + i];
+            GGML_ASSERT(id >= 0 && id < kv);
+            if (!std::isfinite(ggml_fp16_to_fp32(m[t*kv + id]))) {
+                id = -1;
+                ++invalid;
+            }
+        }
+        std::sort(compact.begin() + t*2048, compact.begin() + (t+1)*2048,
+                [](int32_t a, int32_t b) {
+                    return (a < 0 ? INT32_MAX : a) < (b < 0 ? INT32_MAX : b);
+                });
+    }
+    ggml_backend_tensor_set(raw_ids, ids.data(), 0, ggml_nbytes(raw_ids));
+    ggml_backend_tensor_set(sparse_ids, compact.data(), 0, ggml_nbytes(sparse_ids));
+    attention_graph dense(backend, q, k, v, mask, raw_ids, false);
+    attention_graph sparse(backend, q, k, v, mask, sparse_ids, true);
+    GGML_ASSERT(ggml_backend_supports_op(backend, dense.out));
+    GGML_ASSERT(ggml_backend_supports_op(backend, sparse.out));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(dense.alloc.get(), dense.graph));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(sparse.alloc.get(), sparse.graph));
+    const auto times = compare_us(backend, dense.graph, sparse.graph);
+    std::vector<float> a(ggml_nelements(dense.out)), b(a.size());
+    ggml_backend_tensor_get(dense.out, a.data(), 0, ggml_nbytes(dense.out));
+    ggml_backend_tensor_get(sparse.out, b.data(), 0, ggml_nbytes(sparse.out));
+    double err = 0.0, energy = 0.0, max_abs = 0.0;
+    bool finite = true;
+    for (size_t i = 0; i < a.size(); ++i) {
+        finite = finite && std::isfinite(a[i]) && std::isfinite(b[i]);
+        const double diff = double(a[i]) - b[i];
+        err += diff*diff;
+        energy += double(a[i])*a[i];
+        max_abs = std::max(max_abs, std::abs(diff));
+    }
+    const double nmse = err/std::max(energy, 1e-30);
+    const bool parity = finite && nmse <= 5e-4;
+    printf("ATTENTION kv=%lld width=%lld invalid=%lld dense_mask_fa_us=%.3f sparse_fa_only_us=%.3f upper_bound_speedup=%.3f dense_mib=%.2f sparse_mib=%.2f nmse=%.9g max_abs=%.9g parity=%d\n",
+            (long long)kv, (long long)width, (long long)invalid, times.first, times.second, times.first/times.second,
+            ggml_gallocr_get_buffer_size(dense.alloc.get(), 0)/1048576.0,
+            ggml_gallocr_get_buffer_size(sparse.alloc.get(), 0)/1048576.0, nmse, max_abs, parity);
+    // Log a failed sparse tolerance rather than hiding the rest of the
+    // crossover data. Production sparse activation is not part of this test.
+    fflush(stdout);
 }
 
 int main(int argc, char ** argv) {
     const char * name = "CPU";
-    if (argc == 3 && strcmp(argv[1], "--backend") == 0) {
-        name = argv[2];
-    } else if (argc != 1) {
-        fprintf(stderr, "usage: %s [--backend CPU|ROCm0|ROCm1]\n", argv[0]);
-        return 1;
+    bool bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
+            name = argv[++i];
+        } else if (strcmp(argv[i], "--bench") == 0) {
+            bench = true;
+        } else {
+            fprintf(stderr, "usage: %s [--backend CPU|ROCm0|ROCm1] [--bench]\n", argv[0]);
+            return 1;
+        }
     }
     ggml_backend_load_all();
     ggml_backend_ptr backend(ggml_backend_init_by_name(name, nullptr));
@@ -166,6 +373,7 @@ int main(int argc, char ** argv) {
     printf("backend=%s\n", ggml_backend_name(backend.get()));
     check_case(backend.get(), GGML_TYPE_Q8_0, 4096, 3, 1, 1, false);
     check_case(backend.get(), GGML_TYPE_Q8_0, 4096, 33, 1, 1, false);
+    check_case(backend.get(), GGML_TYPE_Q8_0, 4096, 33, 1, 1, true);
     check_case(backend.get(), GGML_TYPE_Q8_0, 4096, 65, 2, 1, false);
     check_case(backend.get(), GGML_TYPE_F16, 4096, 40, 2, 2, true);
     if (!cpu) {
@@ -173,5 +381,20 @@ int main(int argc, char ** argv) {
     }
     check_reserve(backend.get(), 128);
     check_reserve(backend.get(), 1024);
+    if (bench) {
+        printf("Nemo shapes: indexer 128D x 4, attention 256D x 16:1, top_k=2048, Q8_0 KV\n");
+        printf("Sparse uses host-prepared compact indices: attention-only upper bound; no production dispatch.\n");
+        bench_case(backend.get(), 4096, 4, true);
+        if (!cpu) {
+            for (int64_t kv : {16384, 131072, 500224}) {
+                for (int64_t width : {1, 4, 128}) {
+                    bench_case(backend.get(), kv, width);
+                }
+            }
+            // One target-depth, full-size ubatch; do not run a full matrix
+            // of expensive 1024-query cases.
+            bench_case(backend.get(), 500224, 1024);
+        }
+    }
     return 0;
 }
