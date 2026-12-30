@@ -50,8 +50,9 @@ class Case:
     placement: str
     workload: str = "bench"
     indexer_tile: int = 0
-    indexer_backend_tile: int = 0
-    sparse_min_kv: int = 0
+    indexer_backend_tile: int | None = None
+    sparse_min_kv: int | None = None
+    ubatch: int | None = None
 
     @property
     def label(self):
@@ -60,7 +61,15 @@ class Case:
             label += f"-idxf{self.indexer_backend_tile}"
         elif self.indexer_tile:
             label += f"-idx{self.indexer_tile}"
-        return f"{label}-sp{self.sparse_min_kv}" if self.sparse_min_kv else label
+        if self.indexer_backend_tile is None and self.sparse_min_kv is None:
+            label += "-auto"
+        elif self.sparse_min_kv is None:
+            label += "-spauto"
+        elif self.sparse_min_kv:
+            label += f"-sp{self.sparse_min_kv}"
+        if self.ubatch is not None:
+            label += f"-ub{self.ubatch}"
+        return label
 
 
 def say(message):
@@ -100,6 +109,10 @@ def make_plan(args):
         elif phase == "long":
             quant = args.quant[0] if args.quant else "IQ3_XXS"
             cases.extend(Case(quant, c, args.long_draft, placement, "long") for c in args.contexts)
+        elif phase == "tune":
+            cases.extend(Case(args.quant[0] if args.quant else "IQ3_XXS", args.short_context,
+                              args.long_draft, placement, "tune", ubatch=ub)
+                         for ub in sorted(set(args.tune_ubatches)))
         elif phase == "vision":
             cases.append(Case(args.quant[0] if args.quant else "IQ3_XXS", args.short_context,
                               args.long_draft, placement, "vision"))
@@ -111,12 +124,21 @@ def make_plan(args):
         cases = [dataclasses.replace(c, indexer_backend_tile=tile, sparse_min_kv=sparse)
                  for c in cases for tile, sparse in ((0, 0), (32, 16384))]
     elif args.indexer_backend_tiles is not None:
-        cases = [dataclasses.replace(c, indexer_backend_tile=tile, sparse_min_kv=args.sparse_min_kv)
+        cases = [dataclasses.replace(c, indexer_backend_tile=tile, sparse_min_kv=args.sparse_min_kv or 0)
                  for c in cases for tile in args.indexer_backend_tiles]
-    else:
-        cases = [dataclasses.replace(c, indexer_tile=tile, sparse_min_kv=args.sparse_min_kv)
+    elif args.indexer_tiles is not None:
+        cases = [dataclasses.replace(c, indexer_tile=tile, indexer_backend_tile=0, sparse_min_kv=args.sparse_min_kv or 0)
                  for c in cases for tile in args.indexer_tiles]
+    elif args.sparse_min_kv is not None:
+        cases = [dataclasses.replace(c, sparse_min_kv=args.sparse_min_kv) for c in cases]
     return [c for c in dict.fromkeys(cases) if not args.case or args.case in c.label]
+
+
+def kernel_env(case):
+    values = {"LLAMA_NEMO_INDEXER_TILE": case.indexer_tile,
+              "LLAMA_NEMO_INDEXER_BACKEND_TILE": case.indexer_backend_tile,
+              "LLAMA_NEMO_SPARSE_MIN_KV": case.sparse_min_kv}
+    return {key: None if value is None else str(value) for key, value in values.items()}
 
 
 class HTTP:
@@ -217,15 +239,38 @@ def server(command, env, folder, args, suffix=""):
                                    "LLAMA_MOE_CACHE_IN_GRAPH", "HSA_ENABLE_SDMA", "HSA_ENABLE_PEER_SDMA",
                                    "GGML_CUDA_DISABLE_GRAPHS", "GGML_CUDA_DISABLE_FUSION") if key in env}})
     stop = threading.Event()
+    tune_limits = args.tune_reserve if args.phase == "tune" else {}
+    initial = memory_sample()
+    if any(pci not in initial["gpus"] for pci in tune_limits):
+        raise RuntimeError("tune PCI address not found in AMD driver memory counters")
+    write_json(folder / f"memory-start{suffix}.json", initial)
+    proc = None
     with (folder / f"memory{suffix}.jsonl").open("w") as memory:
         def monitor():
+            consecutive = 0
             while not stop.is_set():
-                memory.write(json.dumps(memory_sample()) + "\n")
+                sample = memory_sample()
+                memory.write(json.dumps(sample) + "\n")
                 memory.flush()
+                if tune_limits and proc is not None and proc.poll() is None:
+                    reasons = []
+                    for pci, reserve in tune_limits.items():
+                        g = sample["gpus"].get(pci)
+                        if not g:
+                            continue
+                        free = (g["total"] - g["used"]) / (1024**2)
+                        growth = (g.get("gtt_used", 0) - initial["gpus"][pci].get("gtt_used", 0)) / (1024**2)
+                        if free < max(128, reserve/2) or growth > 1024:
+                            reasons.append({"pci":pci, "free_mib":free, "gtt_growth_mib":growth})
+                    consecutive = consecutive + 1 if reasons else 0
+                    if consecutive >= 2:
+                        write_json(folder / "tune-guard.json", {"reason":"sustained driver memory pressure", "devices":reasons})
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGTERM)
+                        return
                 stop.wait(.5)
         thread = threading.Thread(target=monitor, daemon=True)
         thread.start()
-        proc = None
         try:
             with (folder / f"server{suffix}.log").open("wb") as log:
                 proc = subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
@@ -278,7 +323,7 @@ def command_for(args, case, binary, cache_dir):
            "--reasoning-budget", "24000", "--no-mmproj-offload",
            "--override-tensor", "^token_embd[.]weight$=CPU",
            "--override-tensor", "^output[.](weight|scale|input_scale)$=" + args.devices.split(",")[0],
-           "--batch-size", str(args.batch), "--ubatch-size", str(args.ubatch),
+           "--batch-size", str(args.batch), "--ubatch-size", str(case.ubatch or args.ubatch),
            "--threads", str(args.threads), "--threads-batch", str(args.threads),
            "--no-context-shift", "--metrics", "--no-webui", "--host", "127.0.0.1",
            "--port", str(args.port), "-lv", "4"]
@@ -428,9 +473,12 @@ def run_case(args, env, binary, case, folder, cache_dir):
     folder.mkdir(parents=True)
     cache_dir.mkdir(parents=True)
     cmd = command_for(args, case, binary, cache_dir)
-    local_env = dict(env, LLAMA_NEMO_INDEXER_TILE=str(case.indexer_tile),
-                     LLAMA_NEMO_INDEXER_BACKEND_TILE=str(case.indexer_backend_tile),
-                     LLAMA_NEMO_SPARSE_MIN_KV=str(case.sparse_min_kv))
+    local_env = dict(env)
+    for key, value in kernel_env(case).items():
+        if value is None:
+            local_env.pop(key, None)  # exercise the actual compiled default
+        else:
+            local_env[key] = value
     # Routing trace changes the cache implementation (disables in-graph
     # lookup). Profiling the production path must not implicitly enable it.
     local_env.pop("LLAMA_MOE_CACHE_TRACE", None)
@@ -455,7 +503,17 @@ def run_case(args, env, binary, case, folder, cache_dir):
     result = {}
     with server(cmd, local_env, folder, args) as http:
         http.request("props", "/props")
-        if case.workload == "vision":
+        ready_to_bench = True
+        if case.workload == "tune":
+            gpu_mem = memory_sample()["gpus"]
+            ready = {pci: (gpu_mem[pci]["total"] - gpu_mem[pci]["used"]) / (1024**2)
+                     for pci in args.tune_reserve}
+            ready_to_bench = all(ready[pci] >= reserve for pci, reserve in args.tune_reserve.items())
+            result["tune_readiness"] = {"free_mib":ready, "min_free_mib":args.tune_reserve,
+                                        "accepted":ready_to_bench}
+        if not ready_to_bench:
+            say("VRAM reserve below target after startup; skip context fill")
+        elif case.workload == "vision":
             result["vision"] = vision(http)
         elif case.workload == "compat":
             result["compaction"] = compaction(http, args, case)
@@ -468,11 +526,11 @@ def run_case(args, env, binary, case, folder, cache_dir):
             if case.workload == "ssd":
                 # Displace the active slot to persist its long prompt before restarting.
                 http.request("ssd-displace", "/completion", dict(request, prompt="An unrelated request.", n_predict=4))
-    if case.sparse_min_kv or case.indexer_backend_tile:
+    if case.sparse_min_kv != 0 or case.indexer_backend_tile != 0:
         log_text = (folder / "server.log").read_text(errors="replace")
         result["kernel_graph_markers"] = [line for line in log_text.splitlines()
             if "NemoChonk direct sparse attention layer" in line or "NemoChonk backend-local indexer layer" in line]
-        if case.sparse_min_kv and case.context >= case.sparse_min_kv and not any(
+        if case.sparse_min_kv != 0 and case.context >= (case.sparse_min_kv or 16384) and not any(
                 "direct sparse attention layer" in line for line in result["kernel_graph_markers"]):
             result["kernel_dispatch_warning"] = "Sparse candidate was requested but no sparse graph selection marker was logged"
 
@@ -495,6 +553,20 @@ def run_case(args, env, binary, case, folder, cache_dir):
     result["peak_driver_vram_bytes"] = peaks
     result["min_driver_free_vram_bytes"] = min_free
     result["peak_driver_gtt_bytes"] = gtt_peaks
+    if case.workload == "tune":
+        initial = json.loads((folder / "memory-start.json").read_text())["gpus"]
+        free = {pci: min_free.get(pci, 0) / (1024**2) for pci in args.tune_reserve}
+        gtt_growth = {pci: (gtt_peaks.get(pci, 0) - initial[pci].get("gtt_used", 0)) / (1024**2)
+                      for pci in args.tune_reserve}
+        reserve_ok = all(free[pci] >= reserve for pci, reserve in args.tune_reserve.items())
+        all_counters = all("gtt_used" in initial[pci] and pci in gtt_peaks for pci in args.tune_reserve)
+        result["tune_qualification"] = {"qualified": bool("bench" in result and reserve_ok and all_counters and
+                                                            all(v <= 1024 for v in gtt_growth.values()) and
+                                                            not result.get("kernel_dispatch_warning") and
+                                                            not (folder / "tune-guard.json").exists()),
+                                        "min_free_mib":free, "peak_gtt_growth_mib":gtt_growth,
+                                        "gtt_counters_available":all_counters,
+                                        "samples":sum(1 for _ in (folder / "memory.jsonl").open())}
     if case.workload == "profile":
         subprocess.run([sys.executable, str(ROOT/"scripts/moe-measure/profile.py"), str(folder/"gpu-raw"),
                         "--output", str(folder/"gpu-summary.json")], check=True)
@@ -523,7 +595,7 @@ def compare_cases(results):
             if right.get("status") != "ok" or right["case"]["draft"] == 0 or "bench" not in right["result"]:
                 continue
             b = right["case"]
-            if any(a[k] != b[k] for k in ("quant","context","placement","workload","indexer_tile","indexer_backend_tile","sparse_min_kv")):
+            if any(a[k] != b[k] for k in ("quant","context","placement","workload","indexer_tile","indexer_backend_tile","sparse_min_kv","ubatch")):
                 continue
             x, y = left["result"]["bench"], right["result"]["bench"]
             comparisons.append({"quant":a["quant"],"context":a["context"], "draft":b["draft"],
@@ -538,14 +610,14 @@ def compare_cases(results):
 def compare_indexers(results):
     comparisons = []
     for left in results:
-        if left.get("status") != "ok" or (left["case"]["indexer_tile"] or left["case"].get("indexer_backend_tile", 0) or left["case"].get("sparse_min_kv", 0)) or "bench" not in left["result"]:
+        if left.get("status") != "ok" or any(left["case"].get(k) != 0 for k in ("indexer_tile", "indexer_backend_tile", "sparse_min_kv")) or "bench" not in left["result"]:
             continue
         a = left["case"]
         for right in results:
-            if right.get("status") != "ok" or not (right["case"]["indexer_tile"] or right["case"].get("indexer_backend_tile", 0) or right["case"].get("sparse_min_kv", 0)) or "bench" not in right["result"]:
+            if right.get("status") != "ok" or all(right["case"].get(k) == 0 for k in ("indexer_tile", "indexer_backend_tile", "sparse_min_kv")) or "bench" not in right["result"]:
                 continue
             b = right["case"]
-            if any(a[k] != b[k] for k in ("quant", "context", "draft", "placement", "workload")):
+            if any(a[k] != b[k] for k in ("quant", "context", "draft", "placement", "workload", "ubatch")):
                 continue
             x, y = left["result"], right["result"]
             xb, yb = x["bench"], y["bench"]
@@ -579,7 +651,7 @@ def int_list(text):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--phase", choices=("quick","matrix","compat","long","ssd","vision","profile","all"), default="quick")
+    p.add_argument("--phase", choices=("quick","matrix","compat","long","ssd","vision","profile","tune","all"), default="quick")
     p.add_argument("--quant", action="append", choices=QUANTS)
     p.add_argument("--case", help="Run only labels containing this substring (use --dry-run to list)")
     p.add_argument("--placement", choices=("auto","resident","cache"), default="auto")
@@ -603,15 +675,20 @@ def main():
     p.add_argument("--draft-lengths",type=int_list,default=[0,1,2,3])
     p.add_argument("--long-draft",type=int,default=3)
     p.add_argument("--batch",type=int,default=1024)
-    p.add_argument("--indexer-tiles", type=int_list, default=[0],
+    p.add_argument("--indexer-tiles", type=int_list,
                    help="NemoChonk query row tiles: 0=upstream, 16/32/64/128=experimental; comma-separated A/B runs")
     p.add_argument("--indexer-backend-tiles", type=int_list,
                    help="Backend-local exact query tiles: 0=upstream, 16/32/64/128=experimental; mutually exclusive with --indexer-tiles")
-    p.add_argument("--sparse-min-kv", type=int, default=0,
-                   help="Direct Nemo sparse attention at this KV extent (0=off, >=4096=opt-in)")
+    p.add_argument("--sparse-min-kv", type=int,
+                   help="Override automatic sparse threshold (0=off; default: compiled dispatcher)")
     p.add_argument("--kernel-ab", action="store_true",
                    help="Exactly baseline (dense) vs candidate (backend tile 32 + sparse from 16384 KV cells)")
     p.add_argument("--ubatch",type=int,default=256)
+    p.add_argument("--tune-ubatches", type=int_list, default=[128,256,512,1024],
+                   help="Main microbatch sizes for short tune cases; draft ubatch stays fixed")
+    p.add_argument("--tune-reserve", action="append", default=[], metavar="PCI=MiB",
+                   help="Required free VRAM per GPU for tune qualification (repeat per GPU)")
+
     p.add_argument("--draft-ubatch",type=int,default=256)
     p.add_argument("--threads",type=int,default=16)
     p.add_argument("--prompt-tokens",type=int,default=8192)
@@ -644,17 +721,31 @@ def main():
         p.error("invalid batch or context size")
     if any(d not in (0,1,2,3) for d in args.draft_lengths+[args.long_draft]) or not 1 <= args.cpu_moe_layers <= 40:
         p.error("draft lengths 0..3, CPU MoE layers 1..40")
-    if any(tile not in (0, 16, 32, 64, 128) for tile in args.indexer_tiles):
+    if args.indexer_tiles is not None and any(tile not in (0, 16, 32, 64, 128) for tile in args.indexer_tiles):
         p.error("--indexer-tiles accepts only 0,16,32,64,128")
     if args.indexer_backend_tiles is not None:
-        if args.indexer_tiles != [0]:
+        if args.indexer_tiles is not None:
             p.error("choose either --indexer-tiles or --indexer-backend-tiles")
         if any(tile not in (0, 16, 32, 64, 128) for tile in args.indexer_backend_tiles):
             p.error("--indexer-backend-tiles accepts only 0,16,32,64,128")
-    if args.sparse_min_kv != 0 and not 4096 <= args.sparse_min_kv <= 2147483647:
+    if args.sparse_min_kv not in (None, 0) and not 4096 <= args.sparse_min_kv <= 2147483647:
         p.error("--sparse-min-kv must be 0 or at least 4096")
-    if args.kernel_ab and (args.indexer_tiles != [0] or args.indexer_backend_tiles is not None or args.sparse_min_kv):
+    if args.kernel_ab and (args.indexer_tiles is not None or args.indexer_backend_tiles is not None or args.sparse_min_kv is not None):
         p.error("--kernel-ab selects the two paired configurations; do not combine with individual indexer/sparse switches")
+    if args.phase == "tune":
+        if args.placement == "resident" or not args.cache_mib:
+            p.error("tune requires fixed cache placement and --cache-mib")
+        if args.kernel_ab or args.indexer_tiles is not None or args.indexer_backend_tiles is not None or args.sparse_min_kv is not None:
+            p.error("tune uses the compiled automatic kernel policy")
+        if any(ub <= 0 or ub > args.batch or ub > 1024 for ub in args.tune_ubatches):
+            p.error("tune ubatches must be 1..min(batch,1024)")
+        try:
+            reserves = {k:int(v) for k,v in (item.split("=") for item in args.tune_reserve)}
+            if len(reserves) != len(args.devices.split(",")) or any(v < 128 for v in reserves.values()):
+                raise ValueError()
+        except ValueError:
+            p.error("tune needs one unique --tune-reserve PCI=MiB per inference GPU (>=128 MiB)")
+        args.tune_reserve = reserves
     cases=make_plan(args)
     if not cases:
         p.error("no matching cases")
@@ -663,9 +754,7 @@ def main():
     if args.dry_run:
         for case in cases:
             print(json.dumps({"case":dataclasses.asdict(case),"argv":command_for(args,case,binary,args.cache_root/stamp/case.label),
-                              "env":{"LLAMA_NEMO_INDEXER_TILE":str(case.indexer_tile),
-                                      "LLAMA_NEMO_INDEXER_BACKEND_TILE":str(case.indexer_backend_tile),
-                                      "LLAMA_NEMO_SPARSE_MIN_KV":str(case.sparse_min_kv)}},ensure_ascii=False))
+                              "env":kernel_env(case)},ensure_ascii=False))
         return 0
     if port_open(args.port):
         p.error(f"port {args.port} already occupied")
@@ -722,7 +811,7 @@ def main():
                                    timeout=600,check=True)
                 report["tests"][test]="passed"
                 save()
-            if any(c.indexer_tile or c.indexer_backend_tile or c.sparse_min_kv for c in cases):
+            if any(c.indexer_tile or c.indexer_backend_tile != 0 or c.sparse_min_kv != 0 for c in cases):
                 for device in dict.fromkeys(args.devices.split(",") + [args.draft_device]):
                     name = f"test-nemochonk-indexer-{device}"
                     say(f"GPU regression: {name}")
@@ -749,7 +838,19 @@ def main():
                 save()
         report["comparisons"]=compare_cases(report["cases"])
         report["indexer_comparisons"]=compare_indexers(report["cases"])
+        if args.phase == "tune":
+            report["tune_ranked"] = sorted([
+                dict(case=e["case"], qualification=e["result"]["tune_qualification"],
+                     cold=e["result"]["bench"]["cold"], warm=e["result"]["bench"]["warm"])
+                for e in report["cases"] if e["status"] == "ok" and
+                e["result"].get("tune_qualification", {}).get("qualified")],
+                key=lambda e:e["cold"].get("prompt_per_second", 0), reverse=True)
+
         report["complete"]=all(e["status"]=="ok" for e in report["cases"])
+        if args.phase == "tune":
+            # A larger ubatch can be rejected without losing the useful
+            # results; distinguish the sweep from a mandatory regression.
+            report["complete"] = bool(report["tune_ranked"])
     except (Exception,KeyboardInterrupt) as error:
         report["error"]=f"{type(error).__name__}: {error}"
         say(report["error"])

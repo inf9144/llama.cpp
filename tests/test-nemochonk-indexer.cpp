@@ -436,6 +436,13 @@ int main(int argc, char ** argv) {
         ggml_backend_cpu_set_n_threads(backend.get(), 4);
     }
     printf("backend=%s\n", ggml_backend_name(backend.get()));
+    // Auto selection avoids small score allocations and never tiles decode.
+    GGML_ASSERT(llama_nemochonk_indexer_auto_tile(500224, 1) == 0);
+    GGML_ASSERT(llama_nemochonk_indexer_auto_tile(500224, 4) == 0);
+    GGML_ASSERT(llama_nemochonk_indexer_auto_tile(16384, 128) == 0);
+    GGML_ASSERT(llama_nemochonk_indexer_auto_tile(32768, 128) == 0);
+    GGML_ASSERT(llama_nemochonk_indexer_auto_tile(131072, 128) == 32);
+    GGML_ASSERT(llama_nemochonk_indexer_auto_tile(500224, 1024) == 32);
     check_backend_scratch_contract();
     check_case(backend.get(), GGML_TYPE_Q8_0, 4096, 3, 1, 1, false);
     check_case(backend.get(), GGML_TYPE_Q8_0, 4096, 33, 1, 1, false);

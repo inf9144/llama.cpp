@@ -63,17 +63,27 @@ inline ggml_tensor * llama_nemochonk_indexer_top_k_tiled(
 // Backend-local fusion: the score tile is private scratch belonging to this
 // node. No score views/concat nodes can extend its lifetime across graph splits.
 // Only enabled for the single-stream NemoChonk shape, on a supporting ROCm device.
-inline int64_t llama_nemochonk_indexer_backend_tile() {
-    static const int64_t tile = []() -> int64_t {
+// Avoid extra launches for small score tensors, but bound the working set
+// for wide/deep prefill. Keep forced modes for regression A/B until the
+// long-context acceptance run is complete.
+inline int64_t llama_nemochonk_indexer_auto_tile(int64_t n_kv, int64_t tokens) {
+    constexpr int64_t tile = 32;
+    constexpr int64_t min_saved_scores = 16*1024*1024/sizeof(float);
+    return n_kv >= 16384 && n_kv <= INT32_MAX && tokens > tile && tokens <= 1024 &&
+           n_kv*(tokens-tile) >= min_saved_scores ? tile : 0;
+}
+
+inline int64_t llama_nemochonk_indexer_backend_tile(int64_t n_kv, int64_t tokens) {
+    static const int64_t forced = []() -> int64_t {
         const char * value = std::getenv("LLAMA_NEMO_INDEXER_BACKEND_TILE");
         if (!value) {
-            return 0;
+            return -1; // automatic
         }
         char * end = nullptr;
         const long n = std::strtol(value, &end, 10);
-        return end != value && *end == '\0' && (n == 16 || n == 32 || n == 64 || n == 128) ? n : 0;
+        return end != value && *end == '\0' && (n == 0 || n == 16 || n == 32 || n == 64 || n == 128) ? n : 0;
     }();
-    return tile;
+    return forced >= 0 ? forced : llama_nemochonk_indexer_auto_tile(n_kv, tokens);
 }
 
 inline ggml_tensor * llama_nemochonk_indexer_top_k_backend(
@@ -96,13 +106,14 @@ inline ggml_tensor * llama_nemochonk_indexer_top_k_backend(
     return ids;
 }
 
-// Opt-in threshold for the direct sparse FA path. Zero (or unset) preserves
-// the dense upstream path. Below the threshold the dense path is preferable.
+// Direct sparse FA is beneficial from 16k measured KV cells on both RDNA3
+// cards. The backend/type/shape checks still gate dispatch. Explicit zero
+// preserves dense for regression or temporary diagnosis.
 inline int64_t llama_nemochonk_sparse_min_kv() {
     static const int64_t min_kv = []() -> int64_t {
         const char * value = std::getenv("LLAMA_NEMO_SPARSE_MIN_KV");
         if (!value) {
-            return 0;
+            return 16384;
         }
         char * end = nullptr;
         const long long n = std::strtoll(value, &end, 10);

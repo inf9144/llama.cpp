@@ -334,3 +334,52 @@ greedy token LCP, MTP and compaction behavior. The full model uses a
 32k actual prompt with 500k reserved, not a 450k context fill. Local
 CPU parity and graph C++ syntax checks passed; ROCm compile/run and
 end-to-end scheduler behavior remain hardware validation items.
+
+### Automatic dispatch and short ubatch tuning (accepted 134940-43339)
+
+Both model-free GPU regressions and the paired 500k-reserved/32k-filled
+full model A/B passed on both RDNA3 devices. All 128 greedy tokens and
+MTP acceptance were identical; compaction reused 249/253 tokens in both
+runs. Prefill 603.16 -> 611.44 t/s; cold decode 94.75 -> 99.98 t/s;
+warm decode 107.04 -> 114.09 t/s. Minimum free driver VRAM increased
+by 517 MiB (XTX) and 198 MiB (7800 XT). All nine main/draft attention
+layers selected the candidate. At 500224 cells the combined graph
+is 4.80/4.87x faster at width 128 and 4.12/4.07x at width 1024.
+
+Automatic Nemo dispatch now uses direct sparse attention from 16384
+KV cells on supported RDNA3 Q8 shapes, and backend-local tile32 when
+the conservative estimated score-scratch saving is at least 16 MiB
+and the KV extent is at least 16384 cells. This heuristic avoids
+short-prefill overhead and leaves decode/verification untiled.
+The exact crossover is not yet fully tuned. The existing diagnostic
+overrides remain temporarily available for controlled A/B and rollback
+during long-context acceptance; ordinary runs require none. The
+harness unsets the experimental switches by default; explicit legacy
+indexer sweeps still isolate against dense attention.
+
+For the next step, measure ubatches with the actual 500k graph reserve
+and a short, identical 8192-token cold/warm request. Keep batch=1024,
+draft ubatch=128, placement, split and expert cache fixed. Build and
+run regressions just once. The sample-based guard skips fill when a
+GPU is below its requested post-startup reserve, and terminates the
+owned server process group after sustained severe VRAM/GTT pressure.
+AMD driver counters are device-wide, not per-process, and 0.5-second
+sampling cannot guarantee prevention or detection of all transient
+evictions. The report ranks only completed cases meeting the sampled
+reserves and GTT growth limit. This does not yet tune expert cache or
+test long-context quality.
+
+```bash
+python3 scripts/moe-measure/nemochonk_ab.py --phase tune --quant IQ3_XXS \
+  --placement cache --short-context 500000 --prompt-tokens 8192 \
+  --completion 64 --tensor-split 58,42 --cpu-moe-layers 12 \
+  --cache-mib 2048,0 --draft-ubatch 128 --tune-ubatches 128,256,512,1024 \
+  --tune-reserve 0000:03:00.0=600 --tune-reserve 0000:14:00.0=350 --offline
+```
+
+Once a safe ubatch is identified, use the remaining per-device headroom
+to compare resident expert placement versus larger hot expert cache.
+Only then perform the full-depth run. At 8k the sparse path need not
+execute during the request; the 500k reserve and previous A/B establish
+its graph memory effect. The final long-context run must verify actual
+dispatch, memory stability, decode, SSD cache and compaction.

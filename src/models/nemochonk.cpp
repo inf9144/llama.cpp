@@ -370,7 +370,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
 
     auto * mask = attn->self_attn_mask.raw;
     mask = mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16);
-    const int64_t backend_tile = llama_nemochonk_indexer_backend_tile();
+    const int64_t backend_tile = llama_nemochonk_indexer_backend_tile(keys->ne[2], tokens);
     if (backend_tile > 0 && tokens > backend_tile && !cparams.training &&
             dim == 128 && heads == 4 && streams == 1 && keys->type == GGML_TYPE_Q8_0 &&
             hparams.indexer_top_k == 2048) {
