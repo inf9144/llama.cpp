@@ -30,7 +30,7 @@ PREFIX = "NemoChonk-Nano-95B-A7B-Preview"
 TEMPLATE = ROOT / "models/templates/llama-cpp-nemochonk-based-codex.jinja"
 QUANTS = ("IQ3_S", "IQ3_XXS")
 TESTS = ("test-nemochonk-codex-template", "test-qwen38-codex-template",
-         "test-responses", "test-prompt-cache-ssd", "test-arg-parser")
+         "test-responses", "test-prompt-cache-ssd", "test-arg-parser", "test-nemochonk-indexer")
 TOOLS = [{"type": "function", "name": "read_note", "description": "Read a note",
           "parameters": {"type": "object", "properties": {"name": {"type": "string"}},
                          "required": ["name"]}}]
@@ -49,10 +49,12 @@ class Case:
     draft: int
     placement: str
     workload: str = "bench"
+    indexer_tile: int = 0
 
     @property
     def label(self):
-        return f"{self.quant}-{self.context}-mtp{self.draft}-{self.placement}-{self.workload}"
+        label = f"{self.quant}-{self.context}-mtp{self.draft}-{self.placement}-{self.workload}"
+        return f"{label}-idx{self.indexer_tile}" if self.indexer_tile else label
 
 
 def say(message):
@@ -98,6 +100,7 @@ def make_plan(args):
         elif phase in ("compat", "ssd", "profile"):
             cases.append(Case(args.quant[0] if args.quant else "IQ3_XXS", args.short_context,
                               args.long_draft, placement, phase))
+    cases = [dataclasses.replace(c, indexer_tile=tile) for c in cases for tile in args.indexer_tiles]
     return [c for c in dict.fromkeys(cases) if not args.case or args.case in c.label]
 
 
@@ -160,7 +163,12 @@ def memory_sample():
         try:
             total = int((dev / "mem_info_vram_total").read_text())
             used = int((dev / "mem_info_vram_used").read_text())
-            result["gpus"][dev.resolve().name] = {"total": total, "used": used}
+            gpu = result["gpus"][dev.resolve().name] = {"total": total, "used": used}
+            for field in ("gtt_total", "gtt_used"):
+                try:
+                    gpu[field] = int((dev / f"mem_info_{field}").read_text())
+                except (OSError, ValueError):
+                    pass
         except (OSError, ValueError):
             pass
     try:
@@ -180,7 +188,7 @@ def server(command, env, folder, args, suffix=""):
     folder.mkdir(parents=True, exist_ok=True)
     write_json(folder / f"launch{suffix}.json", {"argv": command, "env": {
         key: env[key] for key in ("ROCM_PATH", "HIP_VISIBLE_DEVICES", "GGML_ROCM_MALLOC_STAGE_POOL",
-                                   "GGML_ROCM_MALLOC_STAGE_POOL_MIB", "LLAMA_MOE_CACHE_TRACE") if key in env}})
+                                   "GGML_ROCM_MALLOC_STAGE_POOL_MIB", "LLAMA_MOE_CACHE_TRACE", "LLAMA_NEMO_INDEXER_TILE") if key in env}})
     stop = threading.Event()
     with (folder / f"memory{suffix}.jsonl").open("w") as memory:
         def monitor():
@@ -393,7 +401,7 @@ def run_case(args, env, binary, case, folder, cache_dir):
     folder.mkdir(parents=True)
     cache_dir.mkdir(parents=True)
     cmd = command_for(args, case, binary, cache_dir)
-    local_env = dict(env)
+    local_env = dict(env, LLAMA_NEMO_INDEXER_TILE=str(case.indexer_tile))
     if args.trace or case.workload == "profile":
         local_env["LLAMA_MOE_CACHE_TRACE"] = str(folder / "expert-routing.trace")
     if case.workload == "profile":
@@ -425,12 +433,18 @@ def run_case(args, env, binary, case, folder, cache_dir):
                          "reused_prompt":restored.get("timings", {}).get("cache_n", 0) > 0,
                          "same_tokens":restored.get("tokens") == result["bench"]["cold_tokens"],
                          "cache_files":len([p for p in cache_dir.rglob("*") if p.is_file()])}
-    peaks = {}
+    peaks, gtt_peaks, min_free = {}, {}, {}
     for path in folder.glob("memory*.jsonl"):
         for line in path.read_text().splitlines():
             for dev, mem in json.loads(line)["gpus"].items():
                 peaks[dev] = max(peaks.get(dev, 0), mem["used"])
+                free = mem["total"] - mem["used"]
+                min_free[dev] = min(min_free.get(dev, free), free)
+                if "gtt_used" in mem:
+                    gtt_peaks[dev] = max(gtt_peaks.get(dev, 0), mem["gtt_used"])
     result["peak_driver_vram_bytes"] = peaks
+    result["min_driver_free_vram_bytes"] = min_free
+    result["peak_driver_gtt_bytes"] = gtt_peaks
     if case.workload == "profile":
         subprocess.run([sys.executable, str(ROOT/"scripts/moe-measure/profile.py"), str(folder/"gpu-raw"),
                         "--output", str(folder/"gpu-summary.json")], check=True)
@@ -447,7 +461,7 @@ def compare_cases(results):
             if right.get("status") != "ok" or right["case"]["draft"] == 0 or "bench" not in right["result"]:
                 continue
             b = right["case"]
-            if any(a[k] != b[k] for k in ("quant","context","placement","workload")):
+            if any(a[k] != b[k] for k in ("quant","context","placement","workload","indexer_tile")):
                 continue
             x, y = left["result"]["bench"], right["result"]["bench"]
             comparisons.append({"quant":a["quant"],"context":a["context"], "draft":b["draft"],
@@ -456,6 +470,34 @@ def compare_cases(results):
                                 "ar_decode_tps":x["cold"].get("predicted_per_second"),
                                 "mtp_decode_tps":y["cold"].get("predicted_per_second"),
                                 "draft_n":y["cold"].get("draft_n"),"draft_accepted":y["cold"].get("draft_n_accepted")})
+    return comparisons
+
+
+def compare_indexers(results):
+    comparisons = []
+    for left in results:
+        if left.get("status") != "ok" or left["case"]["indexer_tile"] != 0 or "bench" not in left["result"]:
+            continue
+        a = left["case"]
+        for right in results:
+            if right.get("status") != "ok" or right["case"]["indexer_tile"] == 0 or "bench" not in right["result"]:
+                continue
+            b = right["case"]
+            if any(a[k] != b[k] for k in ("quant", "context", "draft", "placement", "workload")):
+                continue
+            x, y = left["result"], right["result"]
+            xb, yb = x["bench"], y["bench"]
+            comparisons.append({
+                "baseline": a, "candidate": b,
+                "same_greedy_tokens": xb["cold_tokens"] == yb["cold_tokens"],
+                "token_lcp": lcp(xb["cold_tokens"], yb["cold_tokens"]),
+                "baseline_cold": xb["cold"], "candidate_cold": yb["cold"],
+                "baseline_warm": xb["warm"], "candidate_warm": yb["warm"],
+                "baseline_peak_vram": x["peak_driver_vram_bytes"],
+                "candidate_peak_vram": y["peak_driver_vram_bytes"],
+                "baseline_peak_gtt": x["peak_driver_gtt_bytes"],
+                "candidate_peak_gtt": y["peak_driver_gtt_bytes"],
+            })
     return comparisons
 
 
@@ -499,6 +541,8 @@ def main():
     p.add_argument("--draft-lengths",type=int_list,default=[0,1,2,3])
     p.add_argument("--long-draft",type=int,default=3)
     p.add_argument("--batch",type=int,default=1024)
+    p.add_argument("--indexer-tiles", type=int_list, default=[0],
+                   help="NemoChonk query row tiles: 0=upstream, 16/32/64/128=experimental; comma-separated A/B runs")
     p.add_argument("--ubatch",type=int,default=256)
     p.add_argument("--draft-ubatch",type=int,default=256)
     p.add_argument("--threads",type=int,default=16)
@@ -532,6 +576,8 @@ def main():
         p.error("invalid batch or context size")
     if any(d not in (0,1,2,3) for d in args.draft_lengths+[args.long_draft]) or not 1 <= args.cpu_moe_layers <= 40:
         p.error("draft lengths 0..3, CPU MoE layers 1..40")
+    if any(tile not in (0, 16, 32, 64, 128) for tile in args.indexer_tiles):
+        p.error("--indexer-tiles accepts only 0,16,32,64,128")
     cases=make_plan(args)
     if not cases:
         p.error("no matching cases")
@@ -539,7 +585,8 @@ def main():
     stamp=dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     if args.dry_run:
         for case in cases:
-            print(json.dumps({"case":dataclasses.asdict(case),"argv":command_for(args,case,binary,args.cache_root/stamp/case.label)},ensure_ascii=False))
+            print(json.dumps({"case":dataclasses.asdict(case),"argv":command_for(args,case,binary,args.cache_root/stamp/case.label),
+                              "env":{"LLAMA_NEMO_INDEXER_TILE":str(case.indexer_tile)}},ensure_ascii=False))
         return 0
     if port_open(args.port):
         p.error(f"port {args.port} already occupied")
@@ -596,6 +643,16 @@ def main():
                                    timeout=600,check=True)
                 report["tests"][test]="passed"
                 save()
+            if any(c.indexer_tile for c in cases):
+                for device in dict.fromkeys(args.devices.split(",") + [args.draft_device]):
+                    name = f"test-nemochonk-indexer-{device}"
+                    say(f"GPU regression: {name}")
+                    with (folder/f"{name}.log").open("wb") as log:
+                        subprocess.run([str(binary.parent/"test-nemochonk-indexer"), "--backend", device],
+                                       cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT,
+                                       timeout=600,check=True)
+                    report["tests"][name]="passed"
+                    save()
         else:
             report["tests"]["skipped"]=True
         for case in cases:
@@ -612,6 +669,7 @@ def main():
             finally:
                 save()
         report["comparisons"]=compare_cases(report["cases"])
+        report["indexer_comparisons"]=compare_indexers(report["cases"])
         report["complete"]=all(e["status"]=="ok" for e in report["cases"])
     except (Exception,KeyboardInterrupt) as error:
         report["error"]=f"{type(error).__name__}: {error}"

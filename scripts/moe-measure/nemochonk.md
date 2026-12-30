@@ -24,8 +24,9 @@ The custom template is selected explicitly via `--chat-template-file`.
 
 The existing fork-wide Responses bridge, expert cache, prefill miss staging,
 SSD prompt cache and ROCm kernels are reused without new kernel changes.
-NemoChonk's indexer/recurrent/attention graph is upstream. Qwen-specific QSA
-and DFlash paths are **not** forcibly enabled on this architecture.
+The default NemoChonk indexer/recurrent/attention graph remains upstream.
+An opt-in query-row-tiled indexer/Top-K experiment is described below.
+Qwen-specific QSA and DFlash paths are **not** forcibly enabled on this architecture.
 Correctness, support for MTP+vision, cache placement, peak VRAM and performance
 must be established by the runs below before considering production.
 
@@ -153,3 +154,51 @@ reasoning budget 24000, `--reasoning-preserve`, CPU projector, and the explicit
 NemoChonk template. Generate the provisional argv with the harness dry-run.
 The production split, cache budgets, batch sizes and MTP n-max must be chosen
 from the actual logs; no production files are overwritten.
+
+
+## Exact indexer/Top-K tiling (experimental)
+
+The stock score tensor is `n_kv * n_query_rows * sizeof(float)`. The
+candidate computes the full key range for each group of query rows and runs
+the existing Top-K immediately, then concatenates only I32 indices. It
+keeps the existing Lightning Indexer and Top-K kernels, masks, KV type,
+top-k width and attention implementation. This is graph-level tiling, not
+a new single fused GPU kernel; the downstream dense mask still exists.
+The smaller graph intermediate is visible to the GGML allocator and is
+not replaced by hidden backend scratch. Decode-sized batches use the
+original graph; short final tiles are balanced to avoid changing the
+4-head HIP tile/vector kernel selection.
+
+`LLAMA_NEMO_INDEXER_TILE=32` enables the candidate in the server process;
+unset or `0` is the upstream reference. Supported tiles are 16, 32, 64,
+128. The mode is fixed for the process lifetime. The harness explicitly
+sets it for each case, adds the tile to the run label and report, and
+records GPU GTT as well as VRAM peaks. For an identical A/B repeat of
+the 500k allocation/32k prompt baseline:
+
+```bash
+python3 scripts/moe-measure/nemochonk_ab.py \
+  --phase quick --quant IQ3_XXS --placement cache \
+  --tensor-split 58,42 --cpu-moe-layers 12 --cache-mib 2048,0 \
+  --short-context 500000 --prompt-tokens 32768 \
+  --ubatch 128 --draft-ubatch 128 --case mtp3 \
+  --compaction-smoke --offline --indexer-tiles 0,32
+```
+
+The harness builds and runs `test-nemochonk-indexer` on CPU, and runs its
+explicit backend variant on both selected GPUs when any candidate tile
+is enabled. Tests compare selected ID sets (Top-K order is unspecified),
+including tail shapes, F16/Q8_0 keys, causal masks with fewer than K valid
+cells, mask broadcasting and ties. It also measures 500k x 128 and
+500k x 1024 allocator sizes without physically allocating the long-context
+tensors, with and without the downstream dense mask.
+
+A/B comparison: use `indexer_comparisons` in report.json; check identical
+settings, greedy token prefix, MTP acceptance, compute reserves, prompt
+and decode timings, and actual peak VRAM/GTT. The measured VRAM target
+under load is 500–600 MiB free on ROCm0 (desktop GPU) and 300–400 MiB on
+ROCm1. These are tuning goals, not enforced safety guarantees. Keep the
+same cache, layer split and ubatches for the first A/B, then retune
+expert cache and increase both ubatches in separate steps. Do not treat
+a short prompt at 500k allocated context as a 450k long-context acceptance
+test. ROCm performance and output equivalence require the actual machine.

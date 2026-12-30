@@ -1,6 +1,7 @@
 #include "models.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-nemochonk-indexer.h"
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
@@ -366,8 +367,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
     weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, streams);
 
     auto * mask = attn->self_attn_mask.raw;
-    auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights,
-            mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
+    mask = mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16);
+    const int64_t tile = llama_nemochonk_indexer_tile();
+    if (tile > 0 && tokens > tile && !cparams.training &&
+            dim == 128 && heads == 4) {
+        auto * indices = llama_nemochonk_indexer_top_k_tiled(ctx0, q, keys, weights, mask, hparams.indexer_top_k, tile);
+        cb(indices, "indexer_top_k_tiled", il);
+        return indices;
+    }
+    auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights, mask);
     cb(scores, "indexer_score", il);
     auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
     cb(indices, "indexer_top_k", il);
