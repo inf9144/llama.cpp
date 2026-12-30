@@ -757,7 +757,53 @@ static bool test_responses_stream_output_indices() {
     return true;
 }
 
+static bool test_responses_tool_choice_conversion() {
+    auto convert = [](const json & choice) {
+        return server_chat_convert_responses_to_chatcmpl(
+            json{{"input", "Use a tool."}, {"tool_choice", choice}}).at("tool_choice");
+    };
+    const json read = {{"type", "function"}, {"function", {{"name", "read_file"}}}};
+    const json patch = {{"type", "function"}, {"function", {{"name", "apply_patch"}}}};
+    const json namespaced = {{"type", "function"}, {"function", {{"name", "mcp..files.read..file"}}}};
+    const auto flat_read = json::parse(R"({"type":"function","name":"read_file"})");
+    const auto flat_patch = json::parse(R"({"type":"custom","name":"apply_patch"})");
+    const auto flat_ns = json::parse(R"({"type":"function","name":"read.file","namespace":"mcp.files"})");
+
+    for (const auto & mode : {"auto", "none", "required"}) {
+        if (convert(mode) != mode) {
+            std::cerr << "Responses string tool_choice changed\n";
+            return false;
+        }
+    }
+    const json flat = {{"type", "allowed_tools"}, {"mode", "required"},
+                       {"tools", json::array({flat_read, flat_patch, flat_ns})}};
+    const json nested = {{"type", "allowed_tools"}, {"allowed_tools", {
+        {"mode", "required"}, {"tools", json::array({read, patch, namespaced})}}}};
+    if (convert(flat_read) != read || convert(flat_patch) != patch ||
+        convert(flat_ns) != namespaced || convert(read) != read ||
+        convert(flat) != nested || convert(nested) != nested) {
+        std::cerr << "Responses named or allowed_tools choice was not converted correctly\n";
+        return false;
+    }
+
+    bool rejected = false;
+    try {
+        convert(json{{"type", "allowed_tools"}, {"mode", "required"}, {"tools", "not an array"}});
+    } catch (const std::invalid_argument &) {
+        rejected = true;
+    }
+    if (!rejected) {
+        std::cerr << "Responses invalid allowed_tools choice was not rejected\n";
+        return false;
+    }
+    return true;
+}
+
 int main() {
+    if (!test_responses_tool_choice_conversion()) {
+        return 1;
+    }
+
     if (!test_responses_stream_output_indices()) {
         return 1;
     }
@@ -808,8 +854,9 @@ int main() {
     const json converted_title =
         server_chat_convert_responses_to_chatcmpl(title_request);
 
-    if (!converted_title.contains("json_schema") ||
-        converted_title.at("json_schema") != title_schema ||
+    if (!converted_title.contains("response_format") ||
+        converted_title.at("response_format").at("type") != "json_schema" ||
+        converted_title.at("response_format").at("json_schema").at("schema") != title_schema ||
         converted_title.contains("text") ||
         converted_title.at("messages").at(0).at("role") != "user") {
         std::cerr << "Responses thread-title JSON schema was not converted correctly\n";

@@ -788,6 +788,49 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
         }
     }
 
+    // Responses tool choices use flat names and a flat allowed_tools object.
+    // The Chat Completions parser expects a nested function / allowed_tools
+    // object. Preserve already nested choices from older compatible clients.
+    if (response_body.contains("tool_choice")) {
+        const auto & choice = response_body.at("tool_choice");
+        if (choice.is_object()) {
+            auto named_tool = [](const json & tool) -> json {
+                if (!tool.is_object()) {
+                    throw std::invalid_argument("Responses tool choice must be an object");
+                }
+                const std::string type = json_value(tool, "type", std::string());
+                if (type == "function" && tool.contains("function")) {
+                    return tool;
+                }
+                if ((type != "function" && type != "custom") || !tool.contains("name") || !tool.at("name").is_string()) {
+                    throw std::invalid_argument("Responses tool choice requires a named function or custom tool");
+                }
+                const std::string name = server_chat_encode_namespace_tool_name(
+                    json_value(tool, "namespace", std::string()), tool.at("name").get<std::string>());
+                return json{{"type", "function"}, {"function", {{"name", name}}}};
+            };
+
+            const std::string type = json_value(choice, "type", std::string());
+            if (type == "function" || type == "custom") {
+                chatcmpl_body["tool_choice"] = named_tool(choice);
+            } else if (type == "allowed_tools") {
+                const auto & allowed = choice.contains("allowed_tools") ? choice.at("allowed_tools") : choice;
+                if (!allowed.is_object() || !allowed.contains("mode") ||
+                    !allowed.contains("tools") || !allowed.at("tools").is_array()) {
+                    throw std::invalid_argument("Responses allowed_tools requires mode and a tools array");
+                }
+                json tools = json::array();
+                for (const auto & tool : allowed.at("tools")) {
+                    tools.push_back(named_tool(tool));
+                }
+                chatcmpl_body["tool_choice"] = {
+                    {"type", "allowed_tools"},
+                    {"allowed_tools", {{"mode", allowed.at("mode")}, {"tools", std::move(tools)}}},
+                };
+            }
+        }
+    }
+
     if (response_body.contains("max_output_tokens")) {
         chatcmpl_body.erase("max_output_tokens");
         chatcmpl_body["max_tokens"] = response_body["max_output_tokens"];
