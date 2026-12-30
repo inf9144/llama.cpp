@@ -116,7 +116,7 @@ def make_plan(args):
         elif phase == "vision":
             cases.append(Case(args.quant[0] if args.quant else "IQ3_XXS", args.short_context,
                               args.long_draft, placement, "vision"))
-        elif phase in ("compat", "ssd", "profile"):
+        elif phase in ("compat", "ssd", "profile", "accept"):
             cases.append(Case(args.quant[0] if args.quant else "IQ3_XXS", args.short_context,
                               args.long_draft, placement, phase))
     if args.kernel_ab:
@@ -392,38 +392,43 @@ def raw_bench(http, args, case):
             "cold_warm_tokens_equal": ct == wt}, request
 
 
-def compaction(http, args, case, long=False):
-    content = text_workload(args, 2)
-    if long:
-        target = min(450000, int(case.context*.90)) - 2048
-        probe = tokenize(http, "compact-probe", content)
-        content = text_workload(args, max(1, int(2 * target / max(1, len(probe)))))
-        actual = tokenize(http, "compact-check-length", content)
-        # Keep a generous output reserve, without silently pretending to hit 450k.
-        if len(actual) > case.context - 8192:
-            content = text_workload(args, max(1, int(2 * (case.context - 8192) / max(1, len(probe)))))
-    user = {"role": "user", "content": "Remember checkpoint key NEMO-4517. " + content +
-            "\nReply ACK without calling any tool."}
+def compaction_body(content, completion=64, instruction="Reply ACK without calling any tool."):
+    user = {"role": "user", "content": "Remember checkpoint key NEMO-4517. " + content + "\n" + instruction}
     body = {"model": "llama-cpp", "input": [{"role": "developer", "content": "Preserve checkpoint keys."}, user],
             "tools": TOOLS, "reasoning": {"effort": "medium"}, "stream": True,
-            "max_output_tokens": 64, "extra_params": {"temperature": 0.0, "seed": 42, "cache_prompt": True,
+            "max_output_tokens": completion, "extra_params": {"temperature": 0.0, "seed": 42, "cache_prompt": True,
                                                       "reasoning_budget_tokens": 32}}
+    return body
+
+
+def compaction_chat(body):
+    user = body["input"][1]
     # /apply-template uses the same server chat parser as Responses. Compare the
     # actual rendered bytes AND the token IDs, rather than infer LCP from timings.
     chat = {"messages": [{"role":"system","content":body["input"][0]["content"]}, user],
             "tools": [{"type":"function","function":{k:v for k,v in t.items() if k != "type"}} for t in TOOLS],
             "reasoning_effort":"medium"}
-    normal_prompt = http.request("template-normal", "/apply-template", chat)["prompt"]
+    return chat
+
+
+def compaction_prefix(http, body, normal_prompt=None, nt=None):
+    chat = compaction_chat(body)
+    if normal_prompt is None:
+        normal_prompt = http.request("template-normal", "/apply-template", chat)["prompt"]
+    if nt is None:
+        nt = tokenize(http, "template-normal-tokens", normal_prompt, special=True)
     compact_prompt = http.request("template-compaction", "/apply-template",
                                   dict(chat, chat_template_kwargs={"is_compaction":True}))["prompt"]
-    nt = tokenize(http, "template-normal-tokens", normal_prompt, special=True)
     ct = tokenize(http, "template-compaction-tokens", compact_prompt, special=True)
     prefix = {"bytes_preserved":compact_prompt.startswith(normal_prompt),
               "normal_tokens":len(nt), "token_lcp":lcp(nt,ct)}
     write_json(http.folder/"template-prefix.json", prefix)
     if not prefix["bytes_preserved"] or prefix["token_lcp"] != len(nt):
         raise ValueError(f"compaction prefix changed: {prefix}")
-    seed = http.request("compact-seed", "/v1/responses", body, stream=True)
+    return prefix
+
+
+def finish_compaction(http, args, body, seed, prefix):
     trigger = dict(body, input=body["input"] + [{"type": "compaction_trigger"}], max_output_tokens=args.compaction_tokens,
                    extra_params=dict(body["extra_params"], reasoning_budget_tokens=256))
     compact = http.request("compact", "/v1/responses", trigger, stream=True)
@@ -444,6 +449,88 @@ def compaction(http, args, case, long=False):
                 key_in_resumed="NEMO-4517" in json.dumps(resumed.get("output", [])),
                 completed=compact.get("status") == "completed", timings=compact.get("timings", {}),
                 wall_s=compact["_wall_s"])
+
+
+def compaction(http, args, case, long=False):
+    content = text_workload(args, 2)
+    if long:
+        target = min(450000, int(case.context*.90)) - 2048
+        probe = tokenize(http, "compact-probe", content)
+        content = text_workload(args, max(1, int(2 * target / max(1, len(probe)))))
+        actual = tokenize(http, "compact-check-length", content)
+        # Keep a generous output reserve, without silently pretending to hit 450k.
+        if len(actual) > case.context - 8192:
+            content = text_workload(args, max(1, int(2 * (case.context - 8192) / max(1, len(probe)))))
+    body = compaction_body(content)
+    prefix = compaction_prefix(http, body)
+    seed = http.request("compact-seed", "/v1/responses", body, stream=True)
+    return finish_compaction(http, args, body, seed, prefix)
+
+
+def progressive_accept(http, args, case):
+    # Keep one Responses session/slot and grow only the user text. The
+    # developer message, tools, reasoning effort and request tail stay stable,
+    # so the rendered prefix can be reused instead of filling 450k twice.
+    average = len(tokenize(http, "accept-estimate", text_workload(args, 40))) / 40
+    if average <= 0:
+        raise ValueError("empty progressive fixture")
+    progress = {"stages": [], "complete": False}
+    progress_file = http.folder / "progressive.json"
+    previous_sections, previous_tokens = 0, []
+    for target in args.accept_depths:
+        # Estimate section count, then confirm actual rendered token count.
+        # Avoid slicing text at a lossy tokenizer boundary.
+        count = max(previous_sections + 1, int((target - 512) / average))
+        for attempt in range(5):
+            body = compaction_body(text_workload(args, count), args.completion,
+                "Without calling any tool, summarize the design notes in six concise points and repeat the checkpoint key.")
+            name = f"depth-{target}-render-{attempt}"
+            normal = http.request(name, "/apply-template", compaction_chat(body))["prompt"]
+            nt = tokenize(http, name + "-tokens", normal, special=True)
+            if target - 1024 <= len(nt) <= target:
+                break
+            delta = int((target - 128 - len(nt)) / average)
+            if delta == 0:
+                delta = -1 if len(nt) > target else 1
+            count = max(previous_sections + 1, count + delta)
+        else:
+            raise ValueError(f"unable to render within 1024 tokens of depth {target}: got {len(nt)}")
+        common = lcp(previous_tokens, nt)
+        # Growing only the user text may alter the final instruction/tail
+        # of the preceding prompt, but the large prefix must remain stable.
+        if previous_tokens and common < len(previous_tokens) - 1024:
+            raise ValueError(f"unexpected prefix change at depth {target}: {common}/{len(previous_tokens)}")
+        if target == args.accept_depths[-1]:
+            prefix = compaction_prefix(http, body, normal, nt)
+        say(f"Context-Fill {target}: {len(nt)} rendered tokens, prefix {common}")
+        seed = http.request(f"depth-{target}", "/v1/responses", body, stream=True)
+        usage, timings = seed.get("usage", {}), seed.get("timings", {})
+        input_n = usage.get("input_tokens", 0)
+        cached = usage.get("input_tokens_details", {}).get("cached_tokens", 0)
+        # The Responses path adds BOS on this model, and may restore a
+        # recurrent checkpoint just before the template LCP.
+        reuse_ok = not previous_tokens or cached >= common - min(8192, max(2048, int(common*.02)))
+        row = dict(target=target, sections=count, rendered_tokens=len(nt), input_tokens=input_n,
+                   expected_common_prefix=common, cached_tokens=cached,
+                   new_tokens=timings.get("prompt_n", input_n-cached),
+                   reuse_pass=reuse_ok, status=seed.get("status"), timings=timings,
+                   wall_s=seed["_wall_s"], key_in_response="NEMO-4517" in json.dumps(seed.get("output", [])))
+        progress["stages"].append(row)
+        write_json(progress_file, progress)
+        say(f"Depth {input_n}: cached {cached}, new {row['new_tokens']}, "
+            f"PP {timings.get('prompt_per_second', 0):.2f} t/s, TG {timings.get('predicted_per_second', 0):.2f} t/s")
+        if seed.get("status") not in ("completed", "incomplete") or abs(input_n - len(nt)) > 8:
+            raise ValueError(f"Responses prompt differs from measured rendering: {input_n}/{len(nt)}")
+        if not reuse_ok:
+            raise ValueError(f"progressive prefix reuse too low at depth {target}; do not fill the next depth")
+        if target == args.accept_depths[-1]:
+            say(f"Compaction at {input_n} tokens (reuse final stage, no second context fill)")
+            progress["compaction"] = finish_compaction(http, args, body, seed, prefix)
+            c = progress["compaction"]
+            progress["complete"] = all(c[k] for k in ("reuse_pass", "key_in_checkpoint", "key_in_resumed", "completed"))
+            write_json(progress_file, progress)
+        previous_sections, previous_tokens = count, nt
+    return progress
 
 
 def vision(http):
@@ -517,6 +604,8 @@ def run_case(args, env, binary, case, folder, cache_dir):
             result["vision"] = vision(http)
         elif case.workload == "compat":
             result["compaction"] = compaction(http, args, case)
+        elif case.workload == "accept":
+            result["progressive"] = progressive_accept(http, args, case)
         else:
             result["bench"], request = raw_bench(http, args, case)
             if case.workload == "long" and case.context == max(args.contexts):
@@ -651,7 +740,7 @@ def int_list(text):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--phase", choices=("quick","matrix","compat","long","ssd","vision","profile","tune","all"), default="quick")
+    p.add_argument("--phase", choices=("quick","matrix","compat","long","ssd","vision","profile","tune","accept","all"), default="quick")
     p.add_argument("--quant", action="append", choices=QUANTS)
     p.add_argument("--case", help="Run only labels containing this substring (use --dry-run to list)")
     p.add_argument("--placement", choices=("auto","resident","cache"), default="auto")
@@ -672,6 +761,8 @@ def main():
     p.add_argument("--cache-mib", help="Explicit per-device expert cache budget instead of --moe-cache-fit")
     p.add_argument("--short-context",type=int,default=32768)
     p.add_argument("--contexts",type=int_list,default=[128000,256000,400000,500000])
+    p.add_argument("--accept-depths", type=int_list, default=[32768,128000,256000,450000],
+                   help="Progressive actual Responses input depths for accept; one final compaction")
     p.add_argument("--draft-lengths",type=int_list,default=[0,1,2,3])
     p.add_argument("--long-draft",type=int,default=3)
     p.add_argument("--batch",type=int,default=1024)
@@ -746,6 +837,13 @@ def main():
         except ValueError:
             p.error("tune needs one unique --tune-reserve PCI=MiB per inference GPU (>=128 MiB)")
         args.tune_reserve = reserves
+    if args.phase == "accept":
+        if (not args.accept_depths or args.accept_depths != sorted(set(args.accept_depths)) or
+                min(args.accept_depths) < 4096 or
+                max(args.accept_depths) + args.compaction_tokens + 4096 > args.short_context):
+            p.error("accept depths must be strictly increasing, >=4096, and leave room for compaction")
+        if args.kernel_ab or args.indexer_tiles is not None or args.indexer_backend_tiles is not None or args.sparse_min_kv is not None:
+            p.error("accept uses the compiled automatic kernel policy")
     cases=make_plan(args)
     if not cases:
         p.error("no matching cases")
@@ -847,6 +945,9 @@ def main():
                 key=lambda e:e["cold"].get("prompt_per_second", 0), reverse=True)
 
         report["complete"]=all(e["status"]=="ok" for e in report["cases"])
+        if args.phase == "accept":
+            report["complete"] = report["complete"] and all(
+                e.get("result", {}).get("progressive", {}).get("complete") for e in report["cases"])
         if args.phase == "tune":
             # A larger ubatch can be rejected without losing the useful
             # results; distinguish the sweep from a mandatory regression.

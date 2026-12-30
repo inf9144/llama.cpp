@@ -383,3 +383,56 @@ Only then perform the full-depth run. At 8k the sparse path need not
 execute during the request; the 500k reserve and previous A/B establish
 its graph memory effect. The final long-context run must verify actual
 dispatch, memory stability, decode, SSD cache and compaction.
+
+### All-XTX dynamic expert cache and progressive long-context acceptance
+
+At 500k reserved/8192 filled, batch and ubatch 1024, split 58:42, draft
+ubatch 128, the 1523/1524 handoffs compare fixed 12-layer host experts
+with cache 2688 MiB (A), 11-layer host experts with cache 2048 MiB (B),
+and all layers assigned to ROCm0 with their routed experts on host
+(24 initial layers, cache 14304 MiB on ROCm0 only; C). B actually has
+the same static placement as the 12-layer/2048 MiB reference; the
+boundary layer has no additional routed weights. ROCm1 stays resident,
+as does the draft.
+
+C has 18912 MiB host experts on ROCm0, 14297.31 MiB actual device cache,
+and only 1605.11 MiB main model weights statically resident there.
+The 7800 XT still holds 13223.32 MiB of main model weights. A/C prefill
+1377/1455 t/s, cold decode 110.47/140.51 t/s, warm decode 117.91/149.45
+t/s; decode hit rates 79.17/99.55% and prefill hit rates 55.41/93.68%.
+Minimum sampled free memory C is 640 MiB and 25 MiB, with no meaningful
+device-wide GTT growth during the short run. These figures are for a
+synthetic repeated-document prompt, not general agent quality or
+long-context stability.
+
+The dedicated `accept` phase makes progressively longer Responses
+requests using the same developer message, tools, checkpoint key and
+growing user text. It measures the actually rendered token size,
+validates that its prefix grows, logs observed prefix reuse, new prompt
+tokens and decode timings, and writes progressive.json after each
+depth. At the final depth it reuses that request as the compaction
+seed instead of filling the long prompt again. The compaction prefix
+is checked using actual rendered bytes and token IDs, followed by
+a real checkpoint lifecycle and replay. A low cache reuse or changed
+render stops the sweep rather than silently paying for another full
+fill. Input sizes are within about 1024 tokens below the requested
+depth (plus BOS). Compaction acceptance requires prefix reuse, a
+complete checkpoint and successful key recovery. This is a functional
+smoke test, not a long-context quality benchmark. Memory observation
+remains passive; no artificial VRAM threshold or tune guard in accept.
+
+```bash
+python3 scripts/moe-measure/nemochonk_ab.py --phase accept --quant IQ3_XXS \
+  --placement cache --short-context 500000 \
+  --accept-depths 32768,128000,256000,450000 --completion 128 \
+  --tensor-split 58,42 --cpu-moe-layers 24 --cache-mib 14304,0 \
+  --batch 1024 --ubatch 1024 --draft-ubatch 128 \
+  --binary build-rocm-nemochonk/bin/llama-server --skip-tests --offline
+```
+
+This is a Python-only harness change, so the existing tested binary can
+be reused if it is still the accepted 865963a build. Local mock tests
+validate staged requests, the reused final seed, interruption on lost
+prefix and the original compaction path. Real model/ROCm validation of
+the progressive phase remains pending. SSD restore and image/tool image
+fixtures remain separate acceptance checks.
