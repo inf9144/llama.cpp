@@ -487,7 +487,7 @@ def main():
     p.add_argument("--build-dir", type=Path, default=ROOT / "build-rocm-nemochonk")
     p.add_argument("--binary", type=Path, help="Reuse an already built llama-server; skips build")
     p.add_argument("--skip-tests", action="store_true", help="Skip C++ regression binaries (recorded in report)")
-    p.add_argument("--jobs", type=int, default=16)
+    p.add_argument("--jobs", type=int, default=28, help="Parallel build jobs (default: %(default)s; adjust for available CPU/RAM)")
     p.add_argument("--devices", default="ROCm0,ROCm1")
     p.add_argument("--draft-device", default="ROCm0")
     p.add_argument("--tensor-split", default="58,42", help="Layer ratio; provisional, adjust with measured VRAM")
