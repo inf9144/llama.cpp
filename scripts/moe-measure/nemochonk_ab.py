@@ -556,6 +556,81 @@ def vision(http):
     return {"user_colors_present":colors(first), "tool_colors_present":colors(second)}
 
 
+
+def prepare_accept_restore(args, binary, case, cmd, cache_dir):
+    """Reuse the actual acceptance snapshot, without modifying its files."""
+    source = args.restore_accept
+    report = json.loads((source / "report.json").read_text())
+    entries = [e for e in report["cases"] if e.get("status") == "ok" and
+               e.get("result", {}).get("progressive", {}).get("complete")]
+    if not report.get("complete") or len(entries) != 1:
+        raise ValueError("restore requires one completed progressive acceptance case")
+    old = entries[0]
+    old_case = Case(**old["case"])
+    if dataclasses.replace(old_case, workload="ssd") != case:
+        raise ValueError("restore case must match acceptance quant, context, MTP and placement")
+    if report["binary"]["sha256"] != sha(binary) or report["template_sha256"] != sha(TEMPLATE):
+        raise ValueError("restore requires the same server binary and template")
+    if report["args"]["compaction_tokens"] != args.compaction_tokens:
+        raise ValueError("restore requires the same compaction token limit")
+    old_folder = source / old_case.label
+    old_argv = json.loads((old_folder / "launch.json").read_text())["argv"]
+    original = Path(old_argv[old_argv.index("--cache-ssd-dir") + 1])
+    expected = list(old_argv)
+    expected[0] = str(binary)
+    expected[expected.index("--cache-ssd-dir") + 1] = str(cache_dir)
+    expected[expected.index("--port") + 1] = str(args.port)
+    if cmd != expected:
+        raise ValueError("restore launch options differ from acceptance; use the identical settings")
+    snapshots = sorted(original.rglob("*.lsc"))
+    if not snapshots or original.resolve() == cache_dir.resolve():
+        raise ValueError(f"acceptance SSD snapshots unavailable: {original}")
+    copied = []
+    for src in snapshots:
+        rel = src.relative_to(original)
+        dst = cache_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["cp", "--reflink=auto", "--preserve=timestamps", "--", str(src), str(dst)], check=True)
+        copied.append({"file": str(rel), "bytes": dst.stat().st_size})
+    stage = old["result"]["progressive"]["stages"][-1]
+    name = f"depth-{stage['target']}"
+    body = json.loads((old_folder / f"{name}-request.json").read_text())
+    seed = json.loads((old_folder / f"{name}-response.json").read_text())
+    prefix = json.loads((old_folder / "template-prefix.json").read_text())
+    return body, seed, prefix, copied
+
+
+def ssd_metrics(http, name):
+    with urllib.request.urlopen(http.base + "/metrics", timeout=10) as response:
+        raw = response.read().decode()
+    (http.folder / f"{name}.prom").write_text(raw)
+    metrics = {}
+    for line in raw.splitlines():
+        if line.startswith("llamacpp:prompt_cache_ssd_"):
+            key, value = line.split()
+            metrics[key.removeprefix("llamacpp:")] = float(value)
+    return metrics
+
+
+def restore_acceptance(http, args, restore):
+    body, seed, prefix, copied = restore
+    before = ssd_metrics(http, "ssd-before")
+    if before.get("prompt_cache_ssd_entries", 0) <= 0:
+        raise ValueError("SSD snapshots were not indexed; skip expensive context fill")
+    say(f"Restore acceptance: {seed['usage']['input_tokens']} tokens from SSD, no seed request")
+    result = finish_compaction(http, args, body, seed, prefix)
+    after = ssd_metrics(http, "ssd-after")
+    hit = after.get("prompt_cache_ssd_hits_total", 0) > before.get("prompt_cache_ssd_hits_total", 0)
+    complete = hit and all(result[k] for k in ("reuse_pass", "key_in_checkpoint", "key_in_resumed", "completed"))
+    result = {"source": str(args.restore_accept), "snapshots": copied,
+              "metrics_before": before, "metrics_after": after, "ssd_hit": hit,
+              "compaction": result, "complete": complete}
+    write_json(http.folder / "ssd-accept-restore.json", result)
+    say(f"SSD hit={hit}, reuse={result['compaction']['reuse_ratio']:.4%}, "
+        f"compaction={result['compaction']['wall_s']:.2f} s, pass={complete}")
+    return result
+
+
 def run_case(args, env, binary, case, folder, cache_dir):
     folder.mkdir(parents=True)
     cache_dir.mkdir(parents=True)
@@ -588,6 +663,7 @@ def run_case(args, env, binary, case, folder, cache_dir):
         cmd = [profiler, *trace_args, "--output-format", "csv",
                "--output-directory", str(folder / "gpu-raw"), "--", *cmd]
     result = {}
+    restore = prepare_accept_restore(args, binary, case, cmd, cache_dir) if args.restore_accept else None
     with server(cmd, local_env, folder, args) as http:
         http.request("props", "/props")
         ready_to_bench = True
@@ -600,6 +676,8 @@ def run_case(args, env, binary, case, folder, cache_dir):
                                         "accepted":ready_to_bench}
         if not ready_to_bench:
             say("VRAM reserve below target after startup; skip context fill")
+        elif restore is not None:
+            result["ssd_restore_accept"] = restore_acceptance(http, args, restore)
         elif case.workload == "vision":
             result["vision"] = vision(http)
         elif case.workload == "compat":
@@ -623,7 +701,7 @@ def run_case(args, env, binary, case, folder, cache_dir):
                 "direct sparse attention layer" in line for line in result["kernel_graph_markers"]):
             result["kernel_dispatch_warning"] = "Sparse candidate was requested but no sparse graph selection marker was logged"
 
-    if case.workload == "ssd":
+    if case.workload == "ssd" and restore is None:
         with server(cmd, local_env, folder, args, "-restart") as http:
             restored = http.request("ssd-restore", "/completion", request)
         result["ssd"] = {"restored_timing":restored.get("timings", {}),
@@ -787,6 +865,7 @@ def main():
     p.add_argument("--compaction-tokens",type=int,default=2048)
     p.add_argument("--compaction-smoke",action="store_true", help="Run real Responses compaction on each short case")
     p.add_argument("--ssd-mib",type=int,default=20000)
+    p.add_argument("--restore-accept", type=Path, help="For phase ssd: reuse a completed local acceptance report and its SSD snapshots instead of refilling")
     p.add_argument("--workload",type=Path,help="Optional sanitized text fixture; included in request logs")
     p.add_argument("--trace",action="store_true",help="Record selected-expert trace (may be very large)")
     p.add_argument("--measure",action="store_true",help="Build with LLAMA_MOE_MEASURE (separate build dir recommended)")
@@ -805,6 +884,10 @@ def main():
         args.build_dir=ROOT/"build-rocm-nemochonk-measure"
     if args.workload:
         args.workload=args.workload.expanduser().resolve()
+    if args.restore_accept:
+        args.restore_accept = args.restore_accept.expanduser().resolve()
+        if args.phase != "ssd" or not args.binary or not args.skip_tests or args.trace or args.measure:
+            p.error("--restore-accept requires phase ssd, the original --binary, --skip-tests and no tracing/profiling")
     for name in ("jobs","batch","ubatch","draft_ubatch","threads","prompt_tokens","completion","short_context","ssd_mib","timeout","startup_timeout","compaction_tokens"):
         if getattr(args,name) <= 0:
             p.error(f"--{name.replace('_','-')} must be positive")
@@ -945,6 +1028,9 @@ def main():
                 key=lambda e:e["cold"].get("prompt_per_second", 0), reverse=True)
 
         report["complete"]=all(e["status"]=="ok" for e in report["cases"])
+        if args.restore_accept:
+            report["complete"] = report["complete"] and all(
+                e.get("result", {}).get("ssd_restore_accept", {}).get("complete") for e in report["cases"])
         if args.phase == "accept":
             report["complete"] = report["complete"] and all(
                 e.get("result", {}).get("progressive", {}).get("complete") for e in report["cases"])
