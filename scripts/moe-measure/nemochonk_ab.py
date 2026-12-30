@@ -229,7 +229,9 @@ def model_path(args, case):
 
 
 def command_for(args, case, binary, cache_dir):
-    cmd = [str(binary), "-m", str(model_path(args, case)), "--alias", "llama-cpp",
+    model_args = (["-m", str(model_path(args, case))] if args.models_dir
+                  else ["-hf", f"{args.hf_repo}:{case.quant}"])
+    cmd = [str(binary), *model_args, "--alias", "llama-cpp",
            "--device", args.devices, "--split-mode", "layer", "--tensor-split", args.tensor_split,
            "--gpu-layers", "all", "--fit", "off", "--fit-target", args.fit_target,
            "--load-mode", "mmap", "--lazy-mode", "on", "--cache-ram", "0",
@@ -245,6 +247,8 @@ def command_for(args, case, binary, cache_dir):
            "--threads", str(args.threads), "--threads-batch", str(args.threads),
            "--no-context-shift", "--metrics", "--no-webui", "--host", "127.0.0.1",
            "--port", str(args.port), "-lv", "4"]
+    if args.offline:
+        cmd += ["--offline"]
     if case.placement == "cache":
         # Explicit MoE placement is required: --moe-cache-fit preserves our tensor overrides.
         cmd += ["--n-cpu-moe", str(args.cpu_moe_layers)]
@@ -253,8 +257,12 @@ def command_for(args, case, binary, cache_dir):
         else:
             cmd += ["--moe-cache-fit"]
     if case.draft:
-        cmd += ["--spec-type", "draft-mtp", "--model-draft", str(args.models_dir / f"mtp-{PREFIX}-MXFP4.gguf"),
-                "--spec-draft-device", args.draft_device, "--spec-draft-ngl", "all",
+        # With -hf, draft-mtp makes llama.cpp resolve the MTP sidecar from
+        # the same repo. No second HF repo or duplicate model download.
+        cmd += ["--spec-type", "draft-mtp"]
+        if args.models_dir:
+            cmd += ["--model-draft", str(args.models_dir / f"mtp-{PREFIX}-MXFP4.gguf")]
+        cmd += ["--spec-draft-device", args.draft_device, "--spec-draft-ngl", "all",
                 "--spec-draft-override-tensor", "^token_embd[.]weight$=CPU",
                 "--spec-draft-n-max", str(case.draft),
                 "--spec-draft-sampling", "greedy", "--spec-draft-type-k", "q8_0",
@@ -262,7 +270,12 @@ def command_for(args, case, binary, cache_dir):
     else:
         cmd += ["--spec-type", "none"]
     if case.workload == "vision":
-        cmd += ["--mmproj", str(args.models_dir / f"mmproj-{PREFIX}-Q8_0.gguf")]
+        if args.models_dir:
+            cmd += ["--mmproj", str(args.models_dir / f"mmproj-{PREFIX}-Q8_0.gguf")]
+        else:
+            # Native HF matching selects the closest projector quant, Q8_0
+            # over BF16 for the IQ3 models in the default repository.
+            cmd += ["--mmproj-auto"]
     else:
         cmd += ["--no-mmproj"]
     return cmd
@@ -466,7 +479,10 @@ def main():
     p.add_argument("--quant", action="append", choices=QUANTS)
     p.add_argument("--case", help="Run only labels containing this substring (use --dry-run to list)")
     p.add_argument("--placement", choices=("auto","resident","cache"), default="auto")
-    p.add_argument("--models-dir", type=Path, default=Path.home() / "models/nemochonk")
+    source = p.add_mutually_exclusive_group()
+    source.add_argument("--hf-repo", default=REPO, help="HF repository (default: %(default)s); :quant is added by the harness")
+    source.add_argument("--models-dir", type=Path, help="Use explicit local GGUFs instead of native HF resolution")
+    p.add_argument("--offline", action="store_true", help="Use llama.cpp's existing HF cache without network access")
     p.add_argument("--rocm", type=Path, default=SDK)
     p.add_argument("--build-dir", type=Path, default=ROOT / "build-rocm-nemochonk")
     p.add_argument("--binary", type=Path, help="Reuse an already built llama-server; skips build")
@@ -495,13 +511,16 @@ def main():
     p.add_argument("--trace",action="store_true",help="Record selected-expert trace (may be very large)")
     p.add_argument("--measure",action="store_true",help="Build with LLAMA_MOE_MEASURE (separate build dir recommended)")
     p.add_argument("--port",type=int,default=18080)
-    p.add_argument("--startup-timeout",type=int,default=1200)
+    p.add_argument("--startup-timeout",type=int,default=7200,help="Seconds for initial HF download and model load (default: %(default)s)")
     p.add_argument("--timeout",type=int,default=7200)
     p.add_argument("--output",type=Path,default=ROOT/"bench-results")
     p.add_argument("--cache-root",type=Path,default=Path.home()/".cache/llama-nemochonk-bench")
     p.add_argument("--dry-run",action="store_true",help="Print exact planned cases/argv without building or running")
     args = p.parse_args()
-    args.models_dir=args.models_dir.expanduser().resolve()
+    if args.models_dir:
+        args.models_dir=args.models_dir.expanduser().resolve()
+    elif ":" in args.hf_repo or len(args.hf_repo.split("/")) != 2 or not all(args.hf_repo.split("/")):
+        p.error("--hf-repo must be owner/repository without a :quant suffix; use --quant")
     if args.measure and args.build_dir == ROOT/"build-rocm-nemochonk":
         args.build_dir=ROOT/"build-rocm-nemochonk-measure"
     if args.workload:
@@ -524,14 +543,16 @@ def main():
         return 0
     if port_open(args.port):
         p.error(f"port {args.port} already occupied")
-    required={model_path(args,c) for c in cases}
-    if any(c.draft for c in cases):
-        required.add(args.models_dir/f"mtp-{PREFIX}-MXFP4.gguf")
-    if any(c.workload=="vision" for c in cases):
-        required.add(args.models_dir/f"mmproj-{PREFIX}-Q8_0.gguf")
-    missing=[str(x) for x in sorted(required) if not x.is_file()]
-    if missing:
-        p.error("missing GGUF files:\n"+"\n".join(missing)+"\nDownload from "+REPO)
+    required = set()
+    if args.models_dir:
+        required = {model_path(args,c) for c in cases}
+        if any(c.draft for c in cases):
+            required.add(args.models_dir/f"mtp-{PREFIX}-MXFP4.gguf")
+        if any(c.workload=="vision" for c in cases):
+            required.add(args.models_dir/f"mmproj-{PREFIX}-Q8_0.gguf")
+        missing=[str(x) for x in sorted(required) if not x.is_file()]
+        if missing:
+            p.error("missing GGUF files:\n"+"\n".join(missing)+"\nDownload from "+REPO)
     folder=(args.output/f"nemochonk-{stamp}-{os.getpid()}").resolve()
     folder.mkdir(parents=True)
     cache=(args.cache_root/folder.name).expanduser().resolve()
@@ -540,7 +561,16 @@ def main():
     report={"revision":git("rev-parse","HEAD"),"dirty":git("status","--short"),"args":vars(args),
             "cases":[],"tests":{},"complete":False}
     report["args"]={k:str(v) if isinstance(v,Path) else v for k,v in report["args"].items()}
-    report["models"]=[{"path":str(f),"size":f.stat().st_size,"mtime_ns":f.stat().st_mtime_ns} for f in sorted(required)]
+    if args.models_dir:
+        report["models"]=[{"path":str(f),"size":f.stat().st_size,"mtime_ns":f.stat().st_mtime_ns} for f in sorted(required)]
+    else:
+        # The server logs record the exact resolved cache paths and tensor
+        # metadata; these are requested references, not verified local files.
+        report["models"]=[{"hf_repo":f"{args.hf_repo}:{q}"} for q in sorted({c.quant for c in cases})]
+        if any(c.draft for c in cases):
+            report["models"].append({"hf_repo":args.hf_repo,"sidecar":"mtp","resolution":"automatic"})
+        if any(c.workload=="vision" for c in cases):
+            report["models"].append({"hf_repo":args.hf_repo,"sidecar":"mmproj","resolution":"automatic"})
     def save():
         write_json(folder/"report.json",report)
     try:

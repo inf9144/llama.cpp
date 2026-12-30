@@ -33,23 +33,34 @@ must be established by the runs below before considering production.
 
 Stop the production server first. No existing model or SSD cache is removed.
 The harness starts its own loopback server and kills only its process group.
-Models should be in one directory (default `~/models/nemochonk`):
+By default the harness uses native llama.cpp HF notation:
+`-hf ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:<quant>`.
+Existing cached GGUFs are reused by llama.cpp; missing files are downloaded
+on demand. `--spec-type draft-mtp` automatically resolves the repository's
+MXFP4 MTP sidecar in MTP cases. The vision phase enables automatic projector
+resolution (Q8_0 preferred to BF16 by the current downloader for IQ3); other
+phases explicitly disable mmproj. CPU projector placement is unchanged.
+The initial download is included in server startup, not in the measured
+prompt/decode timings. It builds with ROCm 10.1 in a separate build directory
+and runs the C++ regression binaries first.
+
+```bash
+python3 scripts/moe-measure/nemochonk_ab.py --phase quick --quant IQ3_XXS --compaction-smoke
+```
+
+Add `--offline` to require existing HF cache entries (no network access).
+If necessary, raise `--startup-timeout` for the first download.
+To use explicitly stored GGUFs instead, add `--models-dir /path/to/ggufs`.
+The original expected local filenames are:
 
 - `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf`
 - `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf` (for comparison)
 - `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`
 - `mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (only vision phase)
 
-Use the actual filenames from ISTA-DASLab's GGUF repository. Local model
-files are never downloaded by the harness. It builds with ROCm 10.1 in a
-separate build directory and runs the C++ regression binaries first.
-
-```bash
-python3 scripts/moe-measure/nemochonk_ab.py --phase quick --quant IQ3_XXS --compaction-smoke
-```
-
-If the GGUFs live elsewhere, add `--models-dir /path/to/ggufs`.
-If both quants are present, omit `--quant IQ3_XXS` to test both.
+Omit `--quant IQ3_XXS` to test both quants; this can download both model
+files if not already cached. Use `--hf-repo owner/repo` for an alternative
+compatible repository, with the selected quant appended automatically.
 Use `--dry-run` to see full argv without building or starting anything.
 For an already built matching binary, use `--binary /path/to/llama-server`.
 Do not use an older binary for the template tests.
@@ -105,7 +116,7 @@ cache behavior, not long-context reasoning quality.
 ## Handoff and gates
 
 Return the printed `bench-results/nemochonk-*-handoff.tar.gz`.
-It includes revision, model sizes, binary/template hashes, commands,
+It includes revision, requested HF references or local model sizes, binary/template hashes, commands,
 build/test logs, server logs, sampled GPU/host memory, exact completion
 tokens, JSON timings and API/SSE logs, and optional trace CSVs/summary.
 It retains failures (including load OOMs) and proceeds with independent cases.
