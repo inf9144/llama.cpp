@@ -51,13 +51,16 @@ class Case:
     workload: str = "bench"
     indexer_tile: int = 0
     indexer_backend_tile: int = 0
+    sparse_min_kv: int = 0
 
     @property
     def label(self):
         label = f"{self.quant}-{self.context}-mtp{self.draft}-{self.placement}-{self.workload}"
         if self.indexer_backend_tile:
-            return f"{label}-idxf{self.indexer_backend_tile}"
-        return f"{label}-idx{self.indexer_tile}" if self.indexer_tile else label
+            label += f"-idxf{self.indexer_backend_tile}"
+        elif self.indexer_tile:
+            label += f"-idx{self.indexer_tile}"
+        return f"{label}-sp{self.sparse_min_kv}" if self.sparse_min_kv else label
 
 
 def say(message):
@@ -103,10 +106,16 @@ def make_plan(args):
         elif phase in ("compat", "ssd", "profile"):
             cases.append(Case(args.quant[0] if args.quant else "IQ3_XXS", args.short_context,
                               args.long_draft, placement, phase))
-    if args.indexer_backend_tiles is not None:
-        cases = [dataclasses.replace(c, indexer_backend_tile=tile) for c in cases for tile in args.indexer_backend_tiles]
+    if args.kernel_ab:
+        # Exactly two cases per workload, not a Cartesian product.
+        cases = [dataclasses.replace(c, indexer_backend_tile=tile, sparse_min_kv=sparse)
+                 for c in cases for tile, sparse in ((0, 0), (32, 16384))]
+    elif args.indexer_backend_tiles is not None:
+        cases = [dataclasses.replace(c, indexer_backend_tile=tile, sparse_min_kv=args.sparse_min_kv)
+                 for c in cases for tile in args.indexer_backend_tiles]
     else:
-        cases = [dataclasses.replace(c, indexer_tile=tile) for c in cases for tile in args.indexer_tiles]
+        cases = [dataclasses.replace(c, indexer_tile=tile, sparse_min_kv=args.sparse_min_kv)
+                 for c in cases for tile in args.indexer_tiles]
     return [c for c in dict.fromkeys(cases) if not args.case or args.case in c.label]
 
 
@@ -204,7 +213,7 @@ def server(command, env, folder, args, suffix=""):
     folder.mkdir(parents=True, exist_ok=True)
     write_json(folder / f"launch{suffix}.json", {"argv": command, "env": {
         key: env[key] for key in ("ROCM_PATH", "HIP_VISIBLE_DEVICES", "GGML_ROCM_MALLOC_STAGE_POOL",
-                                   "GGML_ROCM_MALLOC_STAGE_POOL_MIB", "LLAMA_MOE_CACHE_TRACE", "LLAMA_NEMO_INDEXER_TILE", "LLAMA_NEMO_INDEXER_BACKEND_TILE",
+                                   "GGML_ROCM_MALLOC_STAGE_POOL_MIB", "LLAMA_MOE_CACHE_TRACE", "LLAMA_NEMO_INDEXER_TILE", "LLAMA_NEMO_INDEXER_BACKEND_TILE", "LLAMA_NEMO_SPARSE_MIN_KV",
                                    "LLAMA_MOE_CACHE_IN_GRAPH", "HSA_ENABLE_SDMA", "HSA_ENABLE_PEER_SDMA",
                                    "GGML_CUDA_DISABLE_GRAPHS", "GGML_CUDA_DISABLE_FUSION") if key in env}})
     stop = threading.Event()
@@ -420,7 +429,8 @@ def run_case(args, env, binary, case, folder, cache_dir):
     cache_dir.mkdir(parents=True)
     cmd = command_for(args, case, binary, cache_dir)
     local_env = dict(env, LLAMA_NEMO_INDEXER_TILE=str(case.indexer_tile),
-                     LLAMA_NEMO_INDEXER_BACKEND_TILE=str(case.indexer_backend_tile))
+                     LLAMA_NEMO_INDEXER_BACKEND_TILE=str(case.indexer_backend_tile),
+                     LLAMA_NEMO_SPARSE_MIN_KV=str(case.sparse_min_kv))
     # Routing trace changes the cache implementation (disables in-graph
     # lookup). Profiling the production path must not implicitly enable it.
     local_env.pop("LLAMA_MOE_CACHE_TRACE", None)
@@ -458,6 +468,14 @@ def run_case(args, env, binary, case, folder, cache_dir):
             if case.workload == "ssd":
                 # Displace the active slot to persist its long prompt before restarting.
                 http.request("ssd-displace", "/completion", dict(request, prompt="An unrelated request.", n_predict=4))
+    if case.sparse_min_kv or case.indexer_backend_tile:
+        log_text = (folder / "server.log").read_text(errors="replace")
+        result["kernel_graph_markers"] = [line for line in log_text.splitlines()
+            if "NemoChonk direct sparse attention layer" in line or "NemoChonk backend-local indexer layer" in line]
+        if case.sparse_min_kv and case.context >= case.sparse_min_kv and not any(
+                "direct sparse attention layer" in line for line in result["kernel_graph_markers"]):
+            result["kernel_dispatch_warning"] = "Sparse candidate was requested but no sparse graph selection marker was logged"
+
     if case.workload == "ssd":
         with server(cmd, local_env, folder, args, "-restart") as http:
             restored = http.request("ssd-restore", "/completion", request)
@@ -505,7 +523,7 @@ def compare_cases(results):
             if right.get("status") != "ok" or right["case"]["draft"] == 0 or "bench" not in right["result"]:
                 continue
             b = right["case"]
-            if any(a[k] != b[k] for k in ("quant","context","placement","workload","indexer_tile","indexer_backend_tile")):
+            if any(a[k] != b[k] for k in ("quant","context","placement","workload","indexer_tile","indexer_backend_tile","sparse_min_kv")):
                 continue
             x, y = left["result"]["bench"], right["result"]["bench"]
             comparisons.append({"quant":a["quant"],"context":a["context"], "draft":b["draft"],
@@ -520,11 +538,11 @@ def compare_cases(results):
 def compare_indexers(results):
     comparisons = []
     for left in results:
-        if left.get("status") != "ok" or (left["case"]["indexer_tile"] or left["case"].get("indexer_backend_tile", 0)) or "bench" not in left["result"]:
+        if left.get("status") != "ok" or (left["case"]["indexer_tile"] or left["case"].get("indexer_backend_tile", 0) or left["case"].get("sparse_min_kv", 0)) or "bench" not in left["result"]:
             continue
         a = left["case"]
         for right in results:
-            if right.get("status") != "ok" or not (right["case"]["indexer_tile"] or right["case"].get("indexer_backend_tile", 0)) or "bench" not in right["result"]:
+            if right.get("status") != "ok" or not (right["case"]["indexer_tile"] or right["case"].get("indexer_backend_tile", 0) or right["case"].get("sparse_min_kv", 0)) or "bench" not in right["result"]:
                 continue
             b = right["case"]
             if any(a[k] != b[k] for k in ("quant", "context", "draft", "placement", "workload")):
@@ -589,6 +607,10 @@ def main():
                    help="NemoChonk query row tiles: 0=upstream, 16/32/64/128=experimental; comma-separated A/B runs")
     p.add_argument("--indexer-backend-tiles", type=int_list,
                    help="Backend-local exact query tiles: 0=upstream, 16/32/64/128=experimental; mutually exclusive with --indexer-tiles")
+    p.add_argument("--sparse-min-kv", type=int, default=0,
+                   help="Direct Nemo sparse attention at this KV extent (0=off, >=4096=opt-in)")
+    p.add_argument("--kernel-ab", action="store_true",
+                   help="Exactly baseline (dense) vs candidate (backend tile 32 + sparse from 16384 KV cells)")
     p.add_argument("--ubatch",type=int,default=256)
     p.add_argument("--draft-ubatch",type=int,default=256)
     p.add_argument("--threads",type=int,default=16)
@@ -629,6 +651,10 @@ def main():
             p.error("choose either --indexer-tiles or --indexer-backend-tiles")
         if any(tile not in (0, 16, 32, 64, 128) for tile in args.indexer_backend_tiles):
             p.error("--indexer-backend-tiles accepts only 0,16,32,64,128")
+    if args.sparse_min_kv != 0 and not 4096 <= args.sparse_min_kv <= 2147483647:
+        p.error("--sparse-min-kv must be 0 or at least 4096")
+    if args.kernel_ab and (args.indexer_tiles != [0] or args.indexer_backend_tiles is not None or args.sparse_min_kv):
+        p.error("--kernel-ab selects the two paired configurations; do not combine with individual indexer/sparse switches")
     cases=make_plan(args)
     if not cases:
         p.error("no matching cases")
@@ -638,7 +664,8 @@ def main():
         for case in cases:
             print(json.dumps({"case":dataclasses.asdict(case),"argv":command_for(args,case,binary,args.cache_root/stamp/case.label),
                               "env":{"LLAMA_NEMO_INDEXER_TILE":str(case.indexer_tile),
-                                      "LLAMA_NEMO_INDEXER_BACKEND_TILE":str(case.indexer_backend_tile)}},ensure_ascii=False))
+                                      "LLAMA_NEMO_INDEXER_BACKEND_TILE":str(case.indexer_backend_tile),
+                                      "LLAMA_NEMO_SPARSE_MIN_KV":str(case.sparse_min_kv)}},ensure_ascii=False))
         return 0
     if port_open(args.port):
         p.error(f"port {args.port} already occupied")
@@ -695,7 +722,7 @@ def main():
                                    timeout=600,check=True)
                 report["tests"][test]="passed"
                 save()
-            if any(c.indexer_tile or c.indexer_backend_tile for c in cases):
+            if any(c.indexer_tile or c.indexer_backend_tile or c.sparse_min_kv for c in cases):
                 for device in dict.fromkeys(args.devices.split(",") + [args.draft_device]):
                     name = f"test-nemochonk-indexer-{device}"
                     say(f"GPU regression: {name}")

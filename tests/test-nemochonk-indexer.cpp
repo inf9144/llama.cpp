@@ -254,15 +254,26 @@ struct attention_graph {
     ggml_cgraph * graph;
     ggml_tensor * out;
     ggml_tensor * mask = nullptr;
+    ggml_tensor * selection = nullptr;
 
     attention_graph(ggml_backend_t backend, ggml_tensor * q, ggml_tensor * k,
-            ggml_tensor * v, ggml_tensor * raw_mask, ggml_tensor * indices, bool sparse) {
+            ggml_tensor * v, ggml_tensor * raw_mask, ggml_tensor * indices, bool sparse,
+            ggml_tensor * iq = nullptr, ggml_tensor * ik = nullptr, ggml_tensor * w = nullptr) {
         // Distinct first node per graph to avoid sharing the HIP graph-cache key.
         GGML_ASSERT(q->view_src);
         q = ggml_view_4d(ctx.get(), q->view_src, q->ne[0], q->ne[1], q->ne[2], q->ne[3],
                 q->nb[1], q->nb[2], q->nb[3], q->view_offs);
+        // A combined graph uses the actual indexer output directly rather
+        // than reading selected cells to host and uploading them again.
+        if (iq) {
+            GGML_ASSERT(ik && w && !indices);
+            indices = sparse && iq->ne[2] > 32 ?
+                llama_nemochonk_indexer_top_k_backend(ctx.get(), iq, ik, w, raw_mask, 2048, 32) :
+                ggml_top_k(ctx.get(), ggml_lightning_indexer(ctx.get(), iq, ik, w, raw_mask), 2048);
+        }
         if (sparse) {
-            out = ggml_flash_attn_sparse(ctx.get(), q, k, v, indices, 1.0f/16.0f);
+            selection = llama_nemochonk_sparse_ids(ctx.get(), indices, raw_mask);
+            out = ggml_flash_attn_sparse(ctx.get(), q, k, v, selection, 1.0f/16.0f);
         } else {
             mask = ggml_top_k_mask(ctx.get(), raw_mask, indices, nullptr, nullptr, nullptr);
             out = ggml_flash_attn_ext(ctx.get(), q, k, v, mask, 1.0f/16.0f, 0.0f, 0.0f);
@@ -284,7 +295,6 @@ static void bench_case(ggml_backend_t backend, int64_t kv, int64_t width, bool s
     auto * kr = ggml_new_tensor_4d(inputs.get(), GGML_TYPE_Q8_0, 256, 1, kv, 1);
     auto * vr = ggml_dup_tensor(inputs.get(), kr);
     auto * raw_ids = ggml_new_tensor_2d(inputs.get(), GGML_TYPE_I32, 2048, width);
-    auto * sparse_ids = ggml_dup_tensor(inputs.get(), raw_ids);
     auto * q = ggml_permute(inputs.get(), qr, 0, 2, 1, 3);
     auto * k = ggml_permute(inputs.get(), kr, 0, 2, 1, 3);
     auto * v = ggml_permute(inputs.get(), vr, 0, 2, 1, 3);
@@ -321,10 +331,11 @@ static void bench_case(ggml_backend_t backend, int64_t kv, int64_t width, bool s
                 (long long)kv, (long long)width, times.first, ggml_gallocr_get_buffer_size(base.alloc.get(), 0)/1048576.0);
     }
 
-    // Same selected cells in both paths. For this crossover test, build the
-    // sorted, filtered compact indices on the host. Timings deliberately do
-    // NOT include this conversion: sparse is an optimistic kernel-only bound.
-    // No production path is enabled by this benchmark.
+    // Actual TOP_K ordering (possibly unordered), not the sorted vector
+    // returned by evaluate(). The reference compact list is sorted on CPU;
+    // the timed candidate computes the same list entirely on the backend.
+    std::vector<int32_t> raw(ggml_nelements(base.ids));
+    ggml_backend_tensor_get(base.ids, raw.data(), 0, ggml_nbytes(base.ids));
     std::vector<int32_t> compact = ids;
     int64_t invalid = 0;
     for (int64_t t = 0; t < width; ++t) {
@@ -341,15 +352,18 @@ static void bench_case(ggml_backend_t backend, int64_t kv, int64_t width, bool s
                     return (a < 0 ? INT32_MAX : a) < (b < 0 ? INT32_MAX : b);
                 });
     }
-    ggml_backend_tensor_set(raw_ids, ids.data(), 0, ggml_nbytes(raw_ids));
-    ggml_backend_tensor_set(sparse_ids, compact.data(), 0, ggml_nbytes(sparse_ids));
+    ggml_backend_tensor_set(raw_ids, raw.data(), 0, ggml_nbytes(raw_ids));
     attention_graph dense(backend, q, k, v, mask, raw_ids, false);
-    attention_graph sparse(backend, q, k, v, mask, sparse_ids, true);
+    attention_graph sparse(backend, q, k, v, mask, raw_ids, true);
     GGML_ASSERT(ggml_backend_supports_op(backend, dense.out));
     GGML_ASSERT(ggml_backend_supports_op(backend, sparse.out));
+    GGML_ASSERT(ggml_backend_supports_op(backend, sparse.selection));
     GGML_ASSERT(ggml_gallocr_alloc_graph(dense.alloc.get(), dense.graph));
     GGML_ASSERT(ggml_gallocr_alloc_graph(sparse.alloc.get(), sparse.graph));
     const auto times = compare_us(backend, dense.graph, sparse.graph);
+    std::vector<int32_t> selected(compact.size());
+    ggml_backend_tensor_get(sparse.selection, selected.data(), 0, ggml_nbytes(sparse.selection));
+    GGML_ASSERT(selected == compact);
     std::vector<float> a(ggml_nelements(dense.out)), b(a.size());
     ggml_backend_tensor_get(dense.out, a.data(), 0, ggml_nbytes(dense.out));
     ggml_backend_tensor_get(sparse.out, b.data(), 0, ggml_nbytes(sparse.out));
@@ -364,12 +378,39 @@ static void bench_case(ggml_backend_t backend, int64_t kv, int64_t width, bool s
     }
     const double nmse = err/std::max(energy, 1e-30);
     const bool parity = finite && nmse <= 5e-4;
-    printf("ATTENTION kv=%lld width=%lld invalid=%lld dense_mask_fa_us=%.3f sparse_fa_only_us=%.3f upper_bound_speedup=%.3f dense_mib=%.2f sparse_mib=%.2f nmse=%.9g max_abs=%.9g parity=%d\n",
+    printf("ATTENTION kv=%lld width=%lld invalid=%lld dense_mask_fa_us=%.3f sparse_filter_fa_us=%.3f speedup=%.3f dense_mib=%.2f sparse_mib=%.2f exact_ids=1 nmse=%.9g max_abs=%.9g parity=%d\n",
             (long long)kv, (long long)width, (long long)invalid, times.first, times.second, times.first/times.second,
             ggml_gallocr_get_buffer_size(dense.alloc.get(), 0)/1048576.0,
             ggml_gallocr_get_buffer_size(sparse.alloc.get(), 0)/1048576.0, nmse, max_abs, parity);
-    // Log a failed sparse tolerance rather than hiding the rest of the
-    // crossover data. Production sparse activation is not part of this test.
+    // Combined graph at target depth (all indexer, selection, FA nodes on
+    // one backend). This measures actual allocator lifetimes rather than
+    // adding the two isolated reservation figures together.
+    if ((kv == 500224 && width >= 128) || (kv == 4096 && width == 33)) {
+        attention_graph full_dense(backend, q, k, v, mask, nullptr, false, iq, ik, w);
+        attention_graph full_sparse(backend, q, k, v, mask, nullptr, true, iq, ik, w);
+        GGML_ASSERT(ggml_gallocr_alloc_graph(full_dense.alloc.get(), full_dense.graph));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(full_sparse.alloc.get(), full_sparse.graph));
+        const auto whole_times = compare_us(backend, full_dense.graph, full_sparse.graph);
+        ggml_backend_tensor_get(full_sparse.selection, selected.data(), 0, ggml_nbytes(full_sparse.selection));
+        GGML_ASSERT(selected == compact);
+        ggml_backend_tensor_get(full_dense.out, a.data(), 0, ggml_nbytes(full_dense.out));
+        ggml_backend_tensor_get(full_sparse.out, b.data(), 0, ggml_nbytes(full_sparse.out));
+        double full_err = 0.0, full_energy = 0.0;
+        bool full_finite = true;
+        for (size_t i = 0; i < a.size(); ++i) {
+            full_finite = full_finite && std::isfinite(a[i]) && std::isfinite(b[i]);
+            const double diff = double(a[i]) - b[i];
+            full_err += diff*diff;
+            full_energy += double(a[i])*a[i];
+        }
+        const double full_nmse = full_err/std::max(full_energy, 1e-30);
+        printf("COMBINED kv=%lld width=%lld dense_us=%.3f sparse_us=%.3f speedup=%.3f dense_mib=%.2f sparse_mib=%.2f exact_ids=1 nmse=%.9g parity=%d\n",
+                (long long)kv, (long long)width, whole_times.first, whole_times.second,
+                whole_times.first/whole_times.second,
+                ggml_gallocr_get_buffer_size(full_dense.alloc.get(), 0)/1048576.0,
+                ggml_gallocr_get_buffer_size(full_sparse.alloc.get(), 0)/1048576.0,
+                full_nmse, full_finite && full_nmse <= 5e-4);
+    }
     fflush(stdout);
 }
 
@@ -408,9 +449,13 @@ int main(int argc, char ** argv) {
     check_reserve(backend.get(), 1024);
     if (bench) {
         printf("Nemo shapes: indexer 128D x 4, attention 256D x 16:1, top_k=2048, Q8_0 KV\n");
-        printf("Sparse uses host-prepared compact indices: attention-only upper bound; no production dispatch.\n");
+        printf("Sparse includes the actual backend filter/sort; target-depth combined graphs include the indexer too.\n");
         bench_case(backend.get(), 4096, 4, true);
-        if (!cpu) {
+        if (cpu) {
+            // Validate the combined graph with the CPU reference too, so this
+            // catches composition/allocator errors without an AMD device.
+            bench_case(backend.get(), 4096, 33, true);
+        } else {
             for (int64_t kv : {16384, 131072, 500224}) {
                 for (int64_t width : {1, 4, 128}) {
                     bench_case(backend.get(), kv, width);

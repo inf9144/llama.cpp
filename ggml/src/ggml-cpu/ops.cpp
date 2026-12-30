@@ -12599,6 +12599,36 @@ static void ggml_compute_forward_nemo_indexer_top_k(
     }
 }
 
+// Compact the exact selected cells against Nemo's original binary mask.
+static void ggml_compute_forward_nemo_sparse_ids(
+        const ggml_compute_params * params, ggml_tensor * dst) {
+    const auto * top = dst->src[0];
+    const auto * mask = dst->src[1];
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && ggml_is_contiguous(dst));
+    GGML_ASSERT(top->type == GGML_TYPE_I32 && top->ne[0] == 2048 &&
+                mask->type == GGML_TYPE_F16 && mask->ne[1] == top->ne[1]);
+    for (int64_t row = params->ith; row < top->ne[1]; row += params->nth) {
+        const auto * t = (const int32_t *) ((const char *) top->data + row*top->nb[1]);
+        const auto * m = (const ggml_fp16_t *) ((const char *) mask->data + row*mask->nb[1]);
+        auto * out = (int32_t *) ((char *) dst->data + row*dst->nb[1]);
+        int count = 0;
+        for (int i = 0; i < 2048; ++i) {
+            const int32_t cell = t[i];
+            if (cell >= 0 && cell < mask->ne[0]) {
+                const float vis = GGML_CPU_FP16_TO_FP32(m[cell]);
+                // A finite nonzero bias is not representable by sparse FA.
+                GGML_ASSERT(vis == 0.0f || vis == -INFINITY);
+                if (vis == 0.0f) {
+                    out[count++] = cell;
+                }
+            }
+        }
+        std::sort(out, out + count);
+        GGML_ASSERT(std::adjacent_find(out, out + count) == out + count);
+        std::fill(out + count, out + 2048, -1);
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -12608,6 +12638,7 @@ static const struct {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
     { "ggml_internal_nemo_indexer_top_k", ggml_compute_forward_nemo_indexer_top_k },
+    { "ggml_internal_nemo_sparse_ids", ggml_compute_forward_nemo_sparse_ids },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

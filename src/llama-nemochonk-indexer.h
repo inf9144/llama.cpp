@@ -95,3 +95,34 @@ inline ggml_tensor * llama_nemochonk_indexer_top_k_backend(
     ids->op_params[GGML_INTERNAL_OP_PARAMS] = (int32_t) tile;
     return ids;
 }
+
+// Opt-in threshold for the direct sparse FA path. Zero (or unset) preserves
+// the dense upstream path. Below the threshold the dense path is preferable.
+inline int64_t llama_nemochonk_sparse_min_kv() {
+    static const int64_t min_kv = []() -> int64_t {
+        const char * value = std::getenv("LLAMA_NEMO_SPARSE_MIN_KV");
+        if (!value) {
+            return 0;
+        }
+        char * end = nullptr;
+        const long long n = std::strtoll(value, &end, 10);
+        return end != value && *end == '\0' && n >= 4096 && n <= INT32_MAX ? n : 0;
+    }();
+    return min_kv;
+}
+
+// TOP_K supplies unique physical cache cell IDs, in unspecified order. The
+// original binary (0/-inf, no additive bias) KQ mask must still be applied:
+// in short/fragmented rows it can invalidate selected -inf scores.
+// Return valid cells in ascending physical-cell order, then -1 padding.
+// This also stabilizes sparse FA's reduction order across identical selections.
+inline ggml_tensor * llama_nemochonk_sparse_ids(
+        ggml_context * ctx, ggml_tensor * top_k, ggml_tensor * mask) {
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32 && top_k->ne[0] == 2048);
+    GGML_ASSERT(top_k->ne[2] == 1 && top_k->ne[3] == 1 && top_k->ne[1] > 0);
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 && mask->ne[0] > 2048 && mask->ne[0] <= INT32_MAX);
+    GGML_ASSERT(mask->ne[1] == top_k->ne[1] && mask->ne[2] == 1 && mask->ne[3] == 1);
+    ggml_tensor * args[] = { top_k, mask };
+    return ggml_custom_4d(ctx, GGML_TYPE_I32, top_k->ne[0], top_k->ne[1], 1, 1, args, 2,
+            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_nemo_sparse_ids"));
+}

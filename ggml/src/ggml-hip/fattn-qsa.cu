@@ -73,6 +73,109 @@ static __global__ void qsa_select_kernel(const qsa_select_params p) {
     }
 }
 
+// Nemo has one selected cell per score (no pooled blocks/tail). TOP_K emits
+// unique but unordered IDs, and -inf scores may be selected if fewer than
+// 2048 cells are visible. Filter using the original binary mask and sort by
+// physical cell for deterministic reduction order and better KV locality.
+struct nemo_sparse_ids_params {
+    const char * top;
+    const char * mask;
+    int32_t * dst;
+    size_t top_stride, mask_stride;
+    int n_kv;
+};
+
+static __device__ __forceinline__ uint32_t nemo_sparse_visible_cell(
+        const int32_t * top, const half * mask, int i, int n_kv) {
+    const int32_t cell = top[i];
+    return cell >= 0 && cell < n_kv && __half2float(mask[cell]) == 0.0f ?
+            uint32_t(cell) : uint32_t(n_kv);
+}
+
+#ifdef GGML_HIP_QSA_RADIX_AVAILABLE
+__launch_bounds__(256)
+static __global__ void nemo_sparse_ids_radix_kernel(const nemo_sparse_ids_params p) {
+    constexpr int items = 8;
+    using sorter = hipcub::BlockRadixSort<uint32_t, 256, items>;
+    __shared__ typename sorter::TempStorage storage;
+    const int row = blockIdx.x;
+    const auto * top = (const int32_t *) (p.top + row*p.top_stride);
+    const auto * mask = (const half *) (p.mask + row*p.mask_stride);
+    auto * out = p.dst + int64_t(row)*2048;
+    uint32_t keys[items];
+#pragma unroll
+    for (int i = 0; i < items; ++i) {
+        keys[i] = nemo_sparse_visible_cell(top, mask, i*256 + threadIdx.x, p.n_kv);
+    }
+    sorter(storage).Sort(keys, 0, 32 - __clz(uint32_t(p.n_kv)));
+#pragma unroll
+    for (int i = 0; i < items; ++i) {
+        out[threadIdx.x*items + i] = keys[i] < uint32_t(p.n_kv) ? int32_t(keys[i]) : -1;
+    }
+}
+#else
+__launch_bounds__(256)
+static __global__ void nemo_sparse_ids_bitonic_kernel(const nemo_sparse_ids_params p) {
+    __shared__ uint32_t values[2048];
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const auto * top = (const int32_t *) (p.top + row*p.top_stride);
+    const auto * mask = (const half *) (p.mask + row*p.mask_stride);
+    auto * out = p.dst + int64_t(row)*2048;
+    for (int i = tid; i < 2048; i += 256) {
+        values[i] = nemo_sparse_visible_cell(top, mask, i, p.n_kv);
+    }
+    __syncthreads();
+    for (int k = 2; k <= 2048; k *= 2) {
+        for (int j = k/2; j > 0; j /= 2) {
+            for (int i = tid; i < 2048; i += 256) {
+                const int other = i ^ j;
+                if (other > i) {
+                    const uint32_t a = values[i], b = values[other];
+                    if ((i & k) == 0 ? a > b : a < b) {
+                        values[i] = b;
+                        values[other] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    for (int i = tid; i < 2048; i += 256) {
+        out[i] = values[i] < uint32_t(p.n_kv) ? int32_t(values[i]) : -1;
+    }
+}
+#endif
+
+bool ggml_cuda_nemo_sparse_ids_supported(const ggml_tensor * dst) {
+    const auto * top = dst->src[0];
+    const auto * mask = dst->src[1];
+    return top && mask && dst->type == GGML_TYPE_I32 && ggml_is_contiguous(dst) &&
+        top->type == GGML_TYPE_I32 && top->ne[0] == 2048 && top->ne[1] > 0 && top->ne[1] <= 1024 &&
+        top->ne[2] == 1 && top->ne[3] == 1 && top->nb[0] == sizeof(int32_t) &&
+        mask->type == GGML_TYPE_F16 && mask->ne[0] > 2048 && mask->ne[0] <= INT32_MAX &&
+        mask->ne[1] == top->ne[1] && mask->ne[2] == 1 && mask->ne[3] == 1 && mask->nb[0] == sizeof(half) &&
+        ggml_are_same_shape(dst, top);
+}
+
+void ggml_cuda_nemo_sparse_ids(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_cuda_nemo_sparse_ids_supported(dst));
+    ggml_cuda_set_device(ctx.device);
+    const auto * top = dst->src[0];
+    const auto * mask = dst->src[1];
+    const nemo_sparse_ids_params p = {
+        (const char *) top->data, (const char *) mask->data, (int32_t *) dst->data,
+        top->nb[1], mask->nb[1], int(mask->ne[0]),
+    };
+    const ggml_cuda_kernel_launch_params lp(dim3(dst->ne[1], 1, 1), dim3(256, 1, 1), 0, ctx.stream());
+#ifdef GGML_HIP_QSA_RADIX_AVAILABLE
+    ggml_cuda_kernel_launch(nemo_sparse_ids_radix_kernel, lp, p);
+#else
+    ggml_cuda_kernel_launch(nemo_sparse_ids_bitonic_kernel, lp, p);
+#endif
+    CUDA_CHECK(cudaGetLastError());
+}
+
 struct qsa_attn_params {
     const char * q;
     const char * k;

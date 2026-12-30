@@ -288,3 +288,49 @@ available for comparison through `--indexer-tiles`. Keep both disabled by
 default until the full model verifies correctness, peak VRAM/GTT, speed
 and compaction equivalence. CPU oracle and synthetic short-visible-cell
 attention parity passed locally; HIP compilation/testing requires hardware.
+
+### Direct sparse attention integration (opt-in)
+
+The completed 133514-36907 handoff on both RDNA3 devices passed exact
+indexer selection and all attention tolerance checks. At 500224 cells,
+backend-local tile32 reduces the indexer-only allocation from 245.25 to
+62.06 MiB (128 queries) and 1962.00 to 69.06 MiB (1024 queries), at about
+1.4% extra time at that depth. The earlier **attention-only** upper bound
+is 17–48x on the XTX and 19–41x on the 7800 XT for the tested long-context
+shapes, not end-to-end inference speed.
+
+The new experiment eliminates the dense top-k attention mask in eligible
+Nemo layers. A backend-local filter/radix-sort (bitonic fallback) consumes
+the same top-k IDs and original, binary causal mask, produces sorted
+valid physical cells with -1 padding, and feeds the existing RDNA3 Q8
+sparse FA. It preserves the exact selected-cell set; the floating-point
+reduction order can differ slightly. The original causal mask is still
+needed by the indexer. Keep the dense path for unsupported devices,
+shapes, cache placements and shorter KV extents. Both optimizations are
+off by default. The native dense path and existing Qwen paths are
+unchanged when the switches are off.
+
+The updated model-free test includes the real backend filter/sort
+(ATTENTION sparse_filter_fa_us), verifies the selected IDs against a
+host reference, and also measures the full indexer+selection+attention
+graph (COMBINED) at 500224 x 128/1024, plus a short CPU oracle.
+The driver exits nonzero on incomplete matrices or failed parity.
+After it passes, run the exactly paired full-model comparison:
+
+```bash
+python3 scripts/moe-measure/nemochonk_kernels.py && \
+python3 scripts/moe-measure/nemochonk_ab.py --phase quick --quant IQ3_XXS \
+  --placement cache --short-context 500000 --prompt-tokens 32768 \
+  --case mtp3 --tensor-split 58,42 --cpu-moe-layers 12 --cache-mib 2048,0 \
+  --ubatch 128 --draft-ubatch 128 --kernel-ab --compaction-smoke --offline
+```
+
+The pair is dense/upstream baseline vs backend-local tile32 plus
+`LLAMA_NEMO_SPARSE_MIN_KV=16384`. The latter threshold is a conservative
+initial crossover, not a tuned optimum. Independent experiments may use
+`--indexer-backend-tiles 32 --sparse-min-kv 16384`. Server logs and the
+report identify layer selection, fallback, memory, cold/warm timing,
+greedy token LCP, MTP and compaction behavior. The full model uses a
+32k actual prompt with 500k reserved, not a 450k context fill. Local
+CPU parity and graph C++ syntax checks passed; ROCm compile/run and
+end-to-end scheduler behavior remain hardware validation items.

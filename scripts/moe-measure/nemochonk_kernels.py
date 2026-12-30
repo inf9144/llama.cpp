@@ -37,7 +37,7 @@ def main():
         "revision": git("rev-parse", "HEAD"), "dirty": git("status", "--short"),
         "args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
         "results": {}, "complete": False,
-        "method": "No model. Exact top-k sets; sparse FA timing excludes compact index preparation.",
+        "method": "No model. Exact top-k and filtered ID sets; sparse FA timing includes backend filter/sort; target-depth combined graphs include ranking.",
     }
 
     def save():
@@ -68,16 +68,20 @@ def main():
                     subprocess.run([str(binary), "--backend", dev, "--bench"], cwd=ROOT, env=env,
                                    stdout=log, stderr=subprocess.STDOUT, check=True, timeout=args.timeout)
                 lines = (folder / f"{dev}.log").read_text(errors="replace").splitlines()
-                rows = [line for line in lines if line.startswith(("INDEXER ", "ATTENTION ", "reserve-only backend-local"))]
+                rows = [line for line in lines if line.startswith(("INDEXER ", "ATTENTION ", "COMBINED ", "reserve-only backend-local"))]
                 result.update(status="ok", measurements=rows,
                               sparse_parity_failures=[line for line in rows if "parity=0" in line])
                 for line in rows:
                     print(line, flush=True)
                 # Ten practical crossover shapes and a short-visible-cell case.
-                expected = 1 if dev == "CPU" else 11
+                expected = 2 if dev == "CPU" else 11
                 if sum(line.startswith("ATTENTION ") for line in rows) != expected or sum(
                         line.startswith("INDEXER ") for line in rows) != expected:
                     raise RuntimeError(f"{dev}: incomplete kernel matrix, inspect log")
+                if sum(line.startswith("COMBINED ") for line in rows) != (1 if dev == "CPU" else 2):
+                    raise RuntimeError(f"{dev}: incomplete combined graph matrix")
+                if result["sparse_parity_failures"]:
+                    raise RuntimeError(f"{dev}: sparse parity failed; do not activate in model")
             except Exception as error:
                 result.update(status="failed", error=f"{type(error).__name__}: {error}")
                 say(result["error"])

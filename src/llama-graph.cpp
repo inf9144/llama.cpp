@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-nemochonk-indexer.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -19,6 +20,7 @@
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <algorithm>
@@ -3530,7 +3532,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+         ggml_tensor * nemo_sparse_top_k) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3574,8 +3577,60 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
         }
 
+        // The Nemo caller may defer dense top-k mask construction until
+        // the actual Q/K/V tensors are known. Check support on the actual
+        // layer device and cache buffers, not on assumed GPU names/shapes.
+        ggml_tensor * sparse = nullptr;
+        if (nemo_sparse_top_k) {
+            GGML_ASSERT(!kv_rows && !bias && !bias_idxs && !sinks && !v_mla);
+            const auto dev = model.dev_layer(il);
+            const auto local_cache = [dev](const ggml_tensor * t) {
+                while (t->view_src) {
+                    t = t->view_src;
+                }
+                if (!t->buffer) {
+                    return false;
+                }
+                auto * buft = ggml_backend_buffer_get_type(t->buffer);
+                return ggml_backend_buft_get_device(buft) == dev &&
+                       !ggml_backend_buft_is_host(buft);
+            };
+            if (dev && !hparams.use_alibi && hparams.f_max_alibi_bias == 0.0f &&
+                    !hparams.attn_soft_cap && !v_trans &&
+                    std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0 &&
+                    q->type == GGML_TYPE_F32 && q->ne[0] == 256 && q->ne[2] == 16 &&
+                    q->ne[1] <= 1024 && q->ne[3] == 1 &&
+                    k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
+                    k->ne[0] == 256 && v->ne[0] == 256 &&
+                    k->ne[2] == 1 && v->ne[2] == 1 && k->ne[3] == 1 && v->ne[3] == 1 &&
+                    k->ne[1] == v->ne[1] &&
+                    kq_mask->type == GGML_TYPE_F16 && kq_mask->ne[0] == k->ne[1] &&
+                    kq_mask->ne[1] == q->ne[1] && kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1 &&
+                    nemo_sparse_top_k->type == GGML_TYPE_I32 && nemo_sparse_top_k->ne[0] == 2048 &&
+                    nemo_sparse_top_k->ne[1] == q->ne[1] && nemo_sparse_top_k->ne[2] == 1 &&
+                    nemo_sparse_top_k->ne[3] == 1 && local_cache(k) && local_cache(v)) {
+                auto * ids = llama_nemochonk_sparse_ids(ctx0, nemo_sparse_top_k, kq_mask);
+                auto * probe = ggml_flash_attn_sparse(ctx0, q, k, v, ids, kq_scale);
+                if (ggml_backend_dev_supports_op(dev, ids) && ggml_backend_dev_supports_op(dev, probe)) {
+                    cb(ids, "nemochonk_sparse_ids", il);
+                    sparse = probe;
+                    static std::atomic<uint64_t> logged{0};
+                    if (il >= 0 && il < 64 && !(logged.fetch_or(uint64_t(1) << il) & (uint64_t(1) << il))) {
+                        LLAMA_LOG_INFO("%s: NemoChonk direct sparse attention layer %d on %s, min_kv %lld\n",
+                                __func__, il, ggml_backend_dev_name(dev), (long long)llama_nemochonk_sparse_min_kv());
+                    }
+                }
+            }
+            if (!sparse) {
+                kq_mask = build_top_k_mask(kq_mask, nemo_sparse_top_k, il);
+            }
+        }
+
         const auto derived = kq_derived.find(kq_mask);
-        if (kv_rows) {
+        if (sparse) {
+            cur = sparse;
+            res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, cur, il});
+        } else if (kv_rows) {
             cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
                                            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
             res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, cur, il});
@@ -3592,11 +3647,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             }
         }
 
-        ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
-        ggml_flash_attn_ext_set_sinks(cur, sinks);
-        GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
-        ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
-        ggml_prec_set_acc(cur, GGML_PREC_F32);
+        if (!sparse) {
+            ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
+            ggml_flash_attn_ext_set_sinks(cur, sinks);
+            GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
+            ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
+            ggml_prec_set_acc(cur, GGML_PREC_F32);
+        }
 
         if (v_mla) {
 #if 0
@@ -3899,6 +3956,7 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * v;
 
     ggml_tensor * kv_rows = inp->self_attn_mask.rows;
+    ggml_tensor * nemo_sparse_top_k = nullptr;
 
     if (cparams.training) {
         GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
@@ -3925,6 +3983,12 @@ ggml_tensor * llm_graph_context::build_attn(
                 // finish selection before cpy_k so store + gather stay in one CPU split
                 ggml_build_forward_expand(gf, kv_rows);
                 ggml_build_forward_expand(gf, mask);
+            } else if (model.arch == LLM_ARCH_NEMOCHONK && cparams.flash_attn && !kv_rows &&
+                    !kq_b && !sinks && !v_mla && llama_nemochonk_sparse_min_kv() > 0 &&
+                    k->ne[2] >= llama_nemochonk_sparse_min_kv()) {
+                // Keep the original binary mask; the MHA builder either
+                // compacts the selected cells or constructs the usual dense mask.
+                nemo_sparse_top_k = top_k;
             } else {
                 mask = build_top_k_mask(mask, top_k, il);
             }
@@ -3942,7 +4006,7 @@ ggml_tensor * llm_graph_context::build_attn(
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), nemo_sparse_top_k);
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot[il]) {
