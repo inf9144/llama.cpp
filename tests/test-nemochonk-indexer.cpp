@@ -2,6 +2,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-cpp.h"
+#include "../ggml/src/ggml-backend-impl.h"
 #include "../src/llama-nemochonk-indexer.h"
 
 #include <algorithm>
@@ -15,6 +16,28 @@
 
 static ggml_context_ptr make_context() {
     return ggml_context_ptr(ggml_init({2*1024*1024, nullptr, true}));
+}
+
+// Exercise the common backend allocation guard even on a CPU-only build.
+// Simulate exactly the HIP scratch reservation; the normal CPU backend uses
+// the reference implementation and does not request this extra space.
+static void check_backend_scratch_contract() {
+    auto ctx = make_context();
+    auto * q = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 128, 4, 33, 1);
+    auto * k = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_Q8_0, 128, 1, 4096, 1);
+    auto * w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 33);
+    auto * mask = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 4096, 33);
+    auto * ids = llama_nemochonk_indexer_top_k_backend(ctx.get(), q, k, w, mask, 2048, 32);
+    ggml_backend_buffer_type mock = {};
+    mock.iface.get_alloc_size = [](ggml_backend_buffer_type_t, const ggml_tensor * t) -> size_t {
+        return (ggml_nbytes(t) + 127)/128*128 +
+               size_t(t->src[1]->ne[2])*t->op_params[GGML_INTERNAL_OP_PARAMS]*sizeof(float);
+    };
+    GGML_ASSERT(!ggml_op_alloc_size_may_expand(GGML_OP_CUSTOM));
+    const size_t expected = ggml_nbytes(ids) + 4096*32*sizeof(float);
+    GGML_ASSERT(ggml_backend_buft_get_alloc_size(&mock, ids) == expected);
+    printf("PASS backend-local allocation scratch contract: logical=%zu allocated=%zu\n",
+            ggml_nbytes(ids), expected);
 }
 
 struct indexer_graph {
@@ -351,6 +374,7 @@ static void bench_case(ggml_backend_t backend, int64_t kv, int64_t width, bool s
 }
 
 int main(int argc, char ** argv) {
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     const char * name = "CPU";
     bool bench = false;
     for (int i = 1; i < argc; ++i) {
@@ -371,6 +395,7 @@ int main(int argc, char ** argv) {
         ggml_backend_cpu_set_n_threads(backend.get(), 4);
     }
     printf("backend=%s\n", ggml_backend_name(backend.get()));
+    check_backend_scratch_contract();
     check_case(backend.get(), GGML_TYPE_Q8_0, 4096, 3, 1, 1, false);
     check_case(backend.get(), GGML_TYPE_Q8_0, 4096, 33, 1, 1, false);
     check_case(backend.get(), GGML_TYPE_Q8_0, 4096, 33, 1, 1, true);

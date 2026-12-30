@@ -200,11 +200,18 @@ size_t ggml_backend_buft_get_alloc_size(ggml_backend_buffer_type_t buft, const s
         assert(size >= ggml_nbytes(tensor));
 
         // [TAG_ALLOC_SIZE_EXPAND]
-        // if you hit this assert, update ggml_backend_op_alloc_size_may_expand() accordingly
+        // Most internal custom operations have no associated scratch. Allow
+        // only the Nemo indexer, whose HIP backend explicitly accounts for
+        // its private score tile in get_alloc_size. Do not blanket-allow
+        // every GGML_OP_CUSTOM (or change the RPC/other-backend op whitelist).
+        const char * internal_id = size > ggml_nbytes(tensor) ? ggml_internal_op_id(tensor) : nullptr;
+        const bool internal_may_expand = internal_id &&
+            strcmp(internal_id, "ggml_internal_nemo_indexer_top_k") == 0;
         GGML_ASSERT(size <= ggml_nbytes(tensor) ||
                     ggml_op_is_empty(tensor->op) ||
                     ggml_is_quantized(tensor->type) || // [TAG_ALLOC_SIZE_EXPAND]
-                    ggml_op_alloc_size_may_expand(tensor->op));
+                    ggml_op_alloc_size_may_expand(tensor->op) ||
+                    internal_may_expand);
 
         return size;
     }
