@@ -115,6 +115,15 @@ class HTTP:
             write_json(self.folder / f"{name}-request.json", payload)
         req = urllib.request.Request(self.base + endpoint, None if payload is None else json.dumps(payload).encode(),
                                      {"Content-Type": "application/json"})
+        # Keep host clock observations with the request. rocprof's epoch is
+        # not assumed to be the Python monotonic clock; the raw timestamps
+        # allow offline validation/alignment against the profiler records.
+        def clocks():
+            result = {"monotonic_ns": time.monotonic_ns(), "realtime_ns": time.time_ns()}
+            if hasattr(time, "CLOCK_MONOTONIC_RAW"):
+                result["monotonic_raw_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+            return result
+        begin_clocks = clocks()
         start = time.monotonic()
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as response:
@@ -147,6 +156,7 @@ class HTTP:
             (self.folder / f"{name}-http-error.txt").write_bytes(error.read())
             raise RuntimeError(f"{name}: HTTP {error.code}") from error
         data["_wall_s"] = time.monotonic() - start
+        data["_host_clock_window"] = {"start": begin_clocks, "end": clocks()}
         write_json(self.folder / f"{name}-response.json", data)
         return data
 
@@ -188,7 +198,9 @@ def server(command, env, folder, args, suffix=""):
     folder.mkdir(parents=True, exist_ok=True)
     write_json(folder / f"launch{suffix}.json", {"argv": command, "env": {
         key: env[key] for key in ("ROCM_PATH", "HIP_VISIBLE_DEVICES", "GGML_ROCM_MALLOC_STAGE_POOL",
-                                   "GGML_ROCM_MALLOC_STAGE_POOL_MIB", "LLAMA_MOE_CACHE_TRACE", "LLAMA_NEMO_INDEXER_TILE") if key in env}})
+                                   "GGML_ROCM_MALLOC_STAGE_POOL_MIB", "LLAMA_MOE_CACHE_TRACE", "LLAMA_NEMO_INDEXER_TILE",
+                                   "LLAMA_MOE_CACHE_IN_GRAPH", "HSA_ENABLE_SDMA", "HSA_ENABLE_PEER_SDMA",
+                                   "GGML_CUDA_DISABLE_GRAPHS", "GGML_CUDA_DISABLE_FUSION") if key in env}})
     stop = threading.Event()
     with (folder / f"memory{suffix}.jsonl").open("w") as memory:
         def monitor():
@@ -402,13 +414,26 @@ def run_case(args, env, binary, case, folder, cache_dir):
     cache_dir.mkdir(parents=True)
     cmd = command_for(args, case, binary, cache_dir)
     local_env = dict(env, LLAMA_NEMO_INDEXER_TILE=str(case.indexer_tile))
-    if args.trace or case.workload == "profile":
+    # Routing trace changes the cache implementation (disables in-graph
+    # lookup). Profiling the production path must not implicitly enable it.
+    local_env.pop("LLAMA_MOE_CACHE_TRACE", None)
+    if args.trace:
         local_env["LLAMA_MOE_CACHE_TRACE"] = str(folder / "expert-routing.trace")
     if case.workload == "profile":
         profiler = shutil.which("rocprofv3", path=env.get("PATH"))
         if not profiler:
             raise RuntimeError("rocprofv3 not found in ROCm SDK")
-        cmd = [profiler, "--runtime-trace", "--output-format", "csv",
+        # Prefer only the relevant traces instead of every runtime API
+        # category. Persist help for version/option diagnostics. The memory
+        # allocation trace is optional on SDK variants where it is absent.
+        help_result = subprocess.run([profiler, "--help"], env=local_env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     text=True, errors="replace", timeout=30, check=False)
+        (folder / "rocprofv3-help.txt").write_text(help_result.stdout, encoding="utf-8")
+        trace_args = ["--kernel-trace", "--memory-copy-trace", "--hip-runtime-trace"]
+        if "--memory-allocation-trace" in help_result.stdout:
+            trace_args.append("--memory-allocation-trace")
+        cmd = [profiler, *trace_args, "--output-format", "csv",
                "--output-directory", str(folder / "gpu-raw"), "--", *cmd]
     result = {}
     with server(cmd, local_env, folder, args) as http:
@@ -448,6 +473,18 @@ def run_case(args, env, binary, case, folder, cache_dir):
     if case.workload == "profile":
         subprocess.run([sys.executable, str(ROOT/"scripts/moe-measure/profile.py"), str(folder/"gpu-raw"),
                         "--output", str(folder/"gpu-summary.json")], check=True)
+        summary = json.loads((folder/"gpu-summary.json").read_text())
+        if not summary["kernels"]:
+            raise RuntimeError("rocprofv3 produced no kernel trace; see launch.json/server.log")
+        result["profile"] = {
+            "kernel_groups": len(summary["kernels"]),
+            "kernel_calls": sum(k["calls"] for k in summary["kernels"]),
+            "tables": summary["tables"],
+            "coverage_warnings": summary["coverage_warnings"],
+            "routing_trace_enabled": args.trace,
+        }
+        say(f"Profiler: {result['profile']['kernel_calls']} kernel dispatches, "
+            f"{result['profile']['kernel_groups']} agent/kernel groups")
     return result
 
 

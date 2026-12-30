@@ -90,7 +90,7 @@ python3 scripts/moe-measure/nemochonk_ab.py --phase quick --quant IQ3_XXS --plac
 | long | 128k/256k/400k/500k allocated ctx with 90% synthetic prompt fill, cold/warm speed and near-450k compaction at final context. |
 | ssd | Evict prompt, restart server, repeat exact token prompt, inspect restored cache and output. |
 | vision | CPU Q8 projector. Synthetic two-color image as both user and tool output through Responses; verify MTP compatibility. |
-| profile | Short standalone rocprofv3 runtime trace and expert trace, summarize kernels/copies/allocations with the existing profiler script. |
+| profile | Short standalone rocprofv3 kernel, copy, HIP API and optional allocation traces. Routing trace only with explicit --trace, since it alters the expert-cache path. |
 | all | All phases except profile (which is a separate, deliberately intrusive run). |
 
 Run separately rather than launch the entire matrix at once during the first
@@ -202,3 +202,34 @@ same cache, layer split and ubatches for the first A/B, then retune
 expert cache and increase both ubatches in separate steps. Do not treat
 a short prompt at 500k allocated context as a 450k long-context acceptance
 test. ROCm performance and output equivalence require the actual machine.
+
+
+## First production-path profile
+
+Use the identical verified server binary; no model/kernel changes or rebuild
+are needed for this script-only update. With the successful 500k allocation,
+profile a single 16k cold prompt and warm replay, with MTP3 and 64 decode
+tokens, keeping the previous cache and ubatch settings. This is a useful
+initial dynamic GPU trace, not a deep-context benchmark.
+
+```bash
+python3 scripts/moe-measure/nemochonk_ab.py \
+  --phase profile --quant IQ3_XXS --placement cache \
+  --tensor-split 58,42 --cpu-moe-layers 12 --cache-mib 2048,0 \
+  --short-context 500000 --prompt-tokens 16384 --completion 64 \
+  --ubatch 128 --draft-ubatch 128 --indexer-tiles 0 --offline \
+  --binary build-rocm-nemochonk/bin/llama-server --skip-tests
+```
+
+Only reuse a binary whose hash/revision has already been tested. Omit
+`--binary` and `--skip-tests` to rebuild and test. Profiling does not
+implicitly enable expert routing traces (which disable in-graph cache
+lookup); use `--trace` separately only when deliberately diagnosing
+routing. The handoff includes raw per-agent rocprof CSVs, API calls,
+optional allocation trace, GPU memory samples, server log, and raw
+kernel-name summaries. Request responses include observations of host
+clocks to aid offline timing alignment; do not assume matching epochs
+without validation. Tracing itself introduces overhead, so compare normal
+unprofiled timings for speed acceptance. The initial profile will inform
+which indexer/Top-K, masked attention, recurrent and MoE kernels to
+optimize; actual 450k behavior must be verified separately as needed.
