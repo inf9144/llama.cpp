@@ -146,7 +146,7 @@ int main() try {
     const std::string result_end = "[/TOOL_RESULTS]";
     check(mcp_prompt.size() >= result_end.size() && mcp_prompt.compare(mcp_prompt.size() - result_end.size(), result_end.size(), result_end) == 0,
           "default native discovery must end in the normal tool-result delimiter");
-    for (const auto & placement : {std::pair<const char *, const char *>{"after", "[/AVAILABLE_TOOLS]"}, {"after-guided", "[/AVAILABLE_TOOLS]"}, {"after-json", "[/AVAILABLE_TOOLS]"}, {"after-json-full", "[/AVAILABLE_TOOLS]"}, {"inst", "[/INST]"}}) {
+    for (const auto & placement : {std::pair<const char *, const char *>{"after", "[/AVAILABLE_TOOLS]"}, {"after-guided", "[/AVAILABLE_TOOLS]"}, {"after-json", "[/AVAILABLE_TOOLS]"}, {"after-json-full", "[/AVAILABLE_TOOLS]"}, {"before-json", "[/TOOL_RESULTS]"}, {"after-json-inst", "[/INST]"}, {"inst", "[/INST]"}}) {
         auto alternative = mcp;
         alternative["chat_template_kwargs"]["nemochonk_deferred_tools_placement"] = placement.first;
         const auto session = request(opt, alternative);
@@ -159,21 +159,35 @@ int main() try {
         if (std::string(placement.first) == "after-guided") {
             check(text.find("Every function call, including the first call") != std::string::npos, "missing explicit wire-format guidance");
         }
-        if (std::string(placement.first) == "after-json" || std::string(placement.first) == "after-json-full") {
+        const std::string mode = placement.first;
+        if (mode == "after-json" || mode == "after-json-full" || mode == "before-json" || mode == "after-json-inst") {
             const std::string result_begin = "[TOOL_RESULTS]";
             const auto begin = text.find(result_begin, normal.size());
             const auto end = text.find(result_end, begin);
             check(begin != std::string::npos && end != std::string::npos, "missing structured discovery result");
             const auto result = text.substr(begin + result_begin.size(), end - begin - result_begin.size());
             const auto parsed_result = json::parse(result);
-            if (std::string(placement.first) == "after-json") {
+            if (mode != "after-json-full") {
                 check(parsed_result == json{{"tools", json::array({"mcp__websearch.search"})}}, "unexpected compact discovery JSON");
             } else {
                 check(result == converted.at("messages").back().at("content").get<std::string>(),
                       "full result differs from existing Responses tool output");
             }
-            check(text.substr(end + result_end.size()) == mcp_prompt.substr(mcp_block, mcp_block_end + std::string("[/AVAILABLE_TOOLS]").size() - mcp_block),
+            const auto block = text.find("[AVAILABLE_TOOLS]", normal.size());
+            const auto block_end = text.find("[/AVAILABLE_TOOLS]", block);
+            const auto block_suffix = std::string("[/AVAILABLE_TOOLS]").size();
+            check(block != std::string::npos && block_end != std::string::npos, "structured result missing native tools");
+            check(text.substr(block, block_end + block_suffix - block) == mcp_prompt.substr(mcp_block, mcp_block_end + block_suffix - mcp_block),
                   "structured result changed native tool declaration");
+            if (mode == "before-json") {
+                check(block_end + block_suffix == begin, "before-json must declare tools immediately before the result");
+            } else {
+                check(end + result_end.size() == block, "after-json must declare tools immediately after the result");
+            }
+            if (mode == "after-json-inst") {
+                check(text.substr(block_end + block_suffix) == "[INST]Continue the original request using the newly available tools.[/INST]",
+                      "after-json-inst must append the normal continuation instruction");
+            }
         }
     }
     const std::string mcp_call = R"([TOOL_CALLS]mcp__websearch.search[ARGS]{"query":"test"})";
