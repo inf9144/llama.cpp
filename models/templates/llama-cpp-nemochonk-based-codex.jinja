@@ -52,8 +52,19 @@
 
 {%- macro tool_result(result) -%}
     {%- if nemochonk_native_deferred_tools | default(true) and nemochonk_deferred_tool_blocks is defined and result.tool_call_id and result.tool_call_id in nemochonk_deferred_tool_blocks -%}
-        {{- '[TOOL_RESULTS]Tool search completed. The following functions are now available in addition to the earlier tools. Call a returned function directly using its exact name and argument schema.[/TOOL_RESULTS]' -}}
-        {{- available_tools(nemochonk_deferred_tool_blocks[result.tool_call_id]) -}}
+        {%- set placement = nemochonk_deferred_tools_placement | default('before') -%}
+        {%- if placement == 'before' -%}
+            {{- available_tools(nemochonk_deferred_tool_blocks[result.tool_call_id]) -}}
+            {{- '[TOOL_RESULTS]Tool search completed. The newly declared functions are now available in addition to the earlier tools. Call a returned function directly using its exact name and argument schema.[/TOOL_RESULTS]' -}}
+        {%- elif placement in ['after', 'inst'] -%}
+            {{- '[TOOL_RESULTS]Tool search completed. The following functions are now available in addition to the earlier tools. Call a returned function directly using its exact name and argument schema.[/TOOL_RESULTS]' -}}
+            {{- available_tools(nemochonk_deferred_tool_blocks[result.tool_call_id]) -}}
+            {%- if placement == 'inst' -%}
+                {{- '[INST]Continue the original request using the newly available tools.[/INST]' -}}
+            {%- endif -%}
+        {%- else -%}
+            {{- raise_exception('Unsupported NemoChonk deferred tool placement') -}}
+        {%- endif -%}
     {%- else -%}
         {{- '[TOOL_RESULTS]' + content(result, namespace(text=false)) + '[/TOOL_RESULTS]' -}}
     {%- endif -%}

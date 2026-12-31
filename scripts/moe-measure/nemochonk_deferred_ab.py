@@ -11,6 +11,7 @@ import collections
 import datetime as dt
 import json
 import os
+import re
 import tarfile
 
 from nemochonk_ab import HTTP, ROOT, git, say, write_json
@@ -74,7 +75,11 @@ def payload(case, seed, args):
                          "reasoning_budget_tokens": args.reasoning_tokens},
     }
     if case != "static":
-        result["chat_template_kwargs"] = {"nemochonk_native_deferred_tools": case == "native"}
+        native = case != "legacy"
+        result["chat_template_kwargs"] = {"nemochonk_native_deferred_tools": native}
+        if native:
+            result["chat_template_kwargs"]["nemochonk_deferred_tools_placement"] = case.removeprefix("native-")
+
     return result
 
 
@@ -82,22 +87,58 @@ def assess(response):
     calls = [i for i in response.get("output", []) if i.get("type") in
              ("function_call", "custom_tool_call", "tool_search_call")]
     names = [f"{i['namespace']}.{i['name']}" if i.get("namespace") else i.get("name", i["type"]) for i in calls]
-    valid = False
-    if names and names[0] == "mcp__websearch.search":
+
+    def arguments(item):
         try:
-            valid = bool(json.loads(calls[0]["arguments"]).get("query", "").strip())
-        except (ValueError, TypeError, AttributeError, KeyError):
-            pass
-    return {"success": valid and all(name == "mcp__websearch.search" for name in names),
-            "calls": names, "usage": response.get("usage", {}), "wall_s": response["_wall_s"],
-            "event": response.get("_event")}
+            value = item.get("arguments", {})
+            return json.loads(value) if isinstance(value, str) else value
+        except ValueError:
+            return {}
+
+    def has_query(value):
+        return isinstance(value, dict) and isinstance(value.get("query"), str) and bool(value["query"].strip())
+
+    valid = False
+    date_calls = 0
+    unexpected = []
+    for name, item in zip(names, calls):
+        args = arguments(item)
+        if name == "mcp__websearch.search" and has_query(args):
+            valid = True
+        elif name == "exec_command" and isinstance(args, dict) and re.match(r"^date(?:\s|$)", str(args.get("cmd", "")).strip()):
+            # The fixture does not include today's date; asking the shell for it is reasonable.
+            date_calls += 1
+        else:
+            unexpected.append(name)
+
+    raw = []
+    for item in response.get("output", []):
+        if item.get("type") != "message":
+            continue
+        for part in item.get("content", []):
+            if part.get("type") != "output_text":
+                continue
+            match = re.match(r"^\s*([A-Za-z0-9_.-]+)\[ARGS\]\s*", part.get("text", ""))
+            if match:
+                try:
+                    value, _ = json.JSONDecoder().raw_decode(part["text"][match.end():])
+                    raw.append({"name": match.group(1), "query_valid": has_query(value)})
+                except ValueError:
+                    raw.append({"name": match.group(1), "query_valid": False})
+
+    intent = valid or any(item["name"] == "mcp__websearch.search" and item["query_valid"] for item in raw)
+    return {"success": valid and not unexpected and not raw, "usable": valid, "intent": intent,
+            "calls": names, "raw_calls": raw, "date_calls": date_calls, "unexpected_calls": unexpected,
+            "usage": response.get("usage", {}), "wall_s": response["_wall_s"], "event": response.get("_event")}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--model", default="llama-cpp")
-    parser.add_argument("--trials", type=int, default=3)
+    parser.add_argument("--trials", type=int, default=5)
+    parser.add_argument("--cases", nargs="+", choices=("static", "legacy", "native-after", "native-before", "native-inst"),
+                        default=["native-after", "native-before", "native-inst"])
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--max-tokens", type=int, default=768)
@@ -112,7 +153,7 @@ def main():
     report = {"revision": git("rev-parse", "HEAD"), "args": vars(args), "cases": []}
     try:
         # Alternate case order between seeds, reducing warm-cache/order bias.
-        cases = ("static", "legacy", "native")
+        cases = tuple(dict.fromkeys(args.cases))
         for trial in range(args.trials):
             for case in cases[trial % len(cases):] + cases[:trial % len(cases)]:
                 seed = args.seed + trial
@@ -122,18 +163,17 @@ def main():
                 except Exception as error:
                     result = {"success": False, "calls": [], "error": str(error)}
                 report["cases"].append({"case": case, "seed": seed, **result})
-                say(f"{label}: {'PASS' if result['success'] else 'FAIL'} {result['calls']} {result.get('error', '')}")
+                outcome = "PASS" if result["success"] else "PARTIAL" if result.get("usable") else "RAW" if result.get("intent") else "FAIL"
+                say(f"{label}: {outcome} {result['calls']} raw={len(result.get('raw_calls', []))} {result.get('error', '')}")
     finally:
-        totals = collections.Counter()
-        for result in report["cases"]:
-            if result["success"]:
-                totals[result["case"]] += 1
-        report["passed"] = {case: totals[case] for case in ("static", "legacy", "native")}
+        for metric in ("success", "usable", "intent"):
+            totals = collections.Counter(r["case"] for r in report["cases"] if r.get(metric))
+            report["passed" if metric == "success" else metric] = {case: totals[case] for case in cases}
         write_json(folder / "report.json", report)
         archive = folder.with_name(f"{folder.name}-handoff.tar.gz")
         with tarfile.open(archive, "w:gz") as tar:
             tar.add(folder, arcname=folder.name)
-        say(f"Passed: {report['passed']}")
+        say(f"Clean: {report['passed']}; usable: {report['usable']}; intent: {report['intent']}")
         say(f"Handoff: {archive}")
 
 

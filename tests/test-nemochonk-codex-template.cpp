@@ -143,6 +143,20 @@ int main() try {
     check(mcp_prompt.substr(mcp_block, mcp_block_end - mcp_block).find("mcp__websearch.search") != std::string::npos,
           "namespaced tool absent from native discovery block");
     check(mcp_prompt.substr(0, mcp_block).find("mcp__websearch.search") == std::string::npos, "tool injected before discovery");
+    const std::string result_end = "[/TOOL_RESULTS]";
+    check(mcp_prompt.size() >= result_end.size() && mcp_prompt.compare(mcp_prompt.size() - result_end.size(), result_end.size(), result_end) == 0,
+          "default native discovery must end in the normal tool-result delimiter");
+    for (const auto & placement : {std::pair<const char *, const char *>{"after", "[/AVAILABLE_TOOLS]"}, {"inst", "[/INST]"}}) {
+        auto alternative = mcp;
+        alternative["chat_template_kwargs"]["nemochonk_deferred_tools_placement"] = placement.first;
+        const auto session = request(opt, alternative);
+        const auto text = session.prompt().str();
+        const std::string suffix = placement.second;
+        check(text.compare(0, normal.size(), normal) == 0, "native discovery variant modified history");
+        check(text.size() >= suffix.size() && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0,
+              "native discovery variant has wrong terminal delimiter");
+        check(session.grammar() == mcp_session.grammar(), "native discovery variant changed grammar");
+    }
     const std::string mcp_call = R"([TOOL_CALLS]mcp__websearch.search[ARGS]{"query":"test"})";
     check(accepts(mcp_session.grammar(), mcp_call), "lazy grammar rejects valid namespaced tool");
     check(!accepts(mcp_session.grammar(), R"([TOOL_CALLS]functions.mcp__websearch.search[ARGS]{"query":"test"})"),
