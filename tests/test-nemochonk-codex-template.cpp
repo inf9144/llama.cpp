@@ -137,67 +137,46 @@ int main() try {
     auto mcp_session = request(opt, mcp);
     const auto mcp_prompt = mcp_session.prompt().str();
     check(mcp_prompt.compare(0, normal.size(), normal) == 0, "discovery invalidated the historical prefix");
-    const auto mcp_block = mcp_prompt.find("[AVAILABLE_TOOLS]", normal.size());
-    const auto mcp_block_end = mcp_prompt.find("[/AVAILABLE_TOOLS]", mcp_block);
-    check(mcp_block != std::string::npos && mcp_block_end != std::string::npos, "missing native discovery block");
-    check(mcp_prompt.substr(mcp_block, mcp_block_end - mcp_block).find("mcp__websearch.search") != std::string::npos,
-          "namespaced tool absent from native discovery block");
-    check(mcp_prompt.substr(0, mcp_block).find("mcp__websearch.search") == std::string::npos, "tool injected before discovery");
+    const std::string result_begin = "[TOOL_RESULTS]";
     const std::string result_end = "[/TOOL_RESULTS]";
-    check(mcp_prompt.size() >= result_end.size() && mcp_prompt.compare(mcp_prompt.size() - result_end.size(), result_end.size(), result_end) == 0,
-          "default native discovery must end in the normal tool-result delimiter");
-    for (const auto & placement : {std::pair<const char *, const char *>{"after", "[/AVAILABLE_TOOLS]"}, {"after-guided", "[/AVAILABLE_TOOLS]"}, {"after-json", "[/AVAILABLE_TOOLS]"}, {"after-json-full", "[/AVAILABLE_TOOLS]"}, {"before-json", "[/TOOL_RESULTS]"}, {"after-json-inst", "[/INST]"}, {"after-json-settings-inst", "[/INST]"}, {"inst", "[/INST]"}}) {
-        auto alternative = mcp;
-        alternative["chat_template_kwargs"]["nemochonk_deferred_tools_placement"] = placement.first;
-        const auto session = request(opt, alternative);
-        const auto text = session.prompt().str();
-        const std::string suffix = placement.second;
-        check(text.compare(0, normal.size(), normal) == 0, "native discovery variant modified history");
-        check(text.size() >= suffix.size() && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0,
-              "native discovery variant has wrong terminal delimiter");
-        check(session.grammar() == mcp_session.grammar(), "native discovery variant changed grammar");
-        if (std::string(placement.first) == "after-guided") {
-            check(text.find("Every function call, including the first call") != std::string::npos, "missing explicit wire-format guidance");
-        }
-        const std::string mode = placement.first;
-        if (mode == "after-json" || mode == "after-json-full" || mode == "before-json" || mode == "after-json-inst" || mode == "after-json-settings-inst") {
-            const std::string result_begin = "[TOOL_RESULTS]";
-            const auto begin = text.find(result_begin, normal.size());
-            const auto end = text.find(result_end, begin);
-            check(begin != std::string::npos && end != std::string::npos, "missing structured discovery result");
-            const auto result = text.substr(begin + result_begin.size(), end - begin - result_begin.size());
-            const auto parsed_result = json::parse(result);
-            if (mode != "after-json-full") {
-                check(parsed_result == json{{"tools", json::array({"mcp__websearch.search"})}}, "unexpected compact discovery JSON");
-            } else {
-                check(result == converted.at("messages").back().at("content").get<std::string>(),
-                      "full result differs from existing Responses tool output");
-            }
-            const auto block = text.find("[AVAILABLE_TOOLS]", normal.size());
-            const auto block_end = text.find("[/AVAILABLE_TOOLS]", block);
-            const auto block_suffix = std::string("[/AVAILABLE_TOOLS]").size();
-            check(block != std::string::npos && block_end != std::string::npos, "structured result missing native tools");
-            check(text.substr(block, block_end + block_suffix - block) == mcp_prompt.substr(mcp_block, mcp_block_end + block_suffix - mcp_block),
-                  "structured result changed native tool declaration");
-            if (mode == "before-json") {
-                check(block_end + block_suffix == begin, "before-json must declare tools immediately before the result");
-            } else {
-                check(end + result_end.size() == block, "after-json must declare tools immediately after the result");
-            }
-            if (mode == "after-json-inst" || mode == "after-json-settings-inst") {
-                std::string expected_tail;
-                if (mode == "after-json-settings-inst") {
-                    const auto settings_begin = normal.find("[MODEL_SETTINGS]");
-                    const auto settings_end = normal.find("[/MODEL_SETTINGS]", settings_begin);
-                    check(settings_begin != std::string::npos && settings_end != std::string::npos, "missing initial model settings");
-                    expected_tail = normal.substr(settings_begin, settings_end + std::string("[/MODEL_SETTINGS]").size() - settings_begin);
-                }
-                expected_tail += "[INST]Continue the original request using the newly available tools.[/INST]";
-                check(text.substr(block_end + block_suffix) == expected_tail,
-                      "invalid continuation instruction or model settings");
-            }
-        }
+    const std::string tools_begin = "[AVAILABLE_TOOLS]";
+    const std::string tools_end = "[/AVAILABLE_TOOLS]";
+    const auto settings_begin = normal.find("[MODEL_SETTINGS]");
+    const auto settings_end = normal.find("[/MODEL_SETTINGS]", settings_begin);
+    check(settings_begin != std::string::npos && settings_end != std::string::npos, "missing initial model settings");
+    const auto settings = normal.substr(settings_begin, settings_end + std::string("[/MODEL_SETTINGS]").size() - settings_begin);
+    auto read_tools = [&](const std::string & text, size_t offset) {
+        const auto begin = text.find(tools_begin, offset);
+        const auto end = text.find(tools_end, begin);
+        check(begin != std::string::npos && end != std::string::npos, "native tool catalog missing");
+        return json::parse(text.substr(begin + tools_begin.size(), end - begin - tools_begin.size()));
+    };
+    auto native_decl = [](const json & tool) {
+        const auto & fn = tool.at("function");
+        return json{{"type", "function"}, {"function", {
+            {"name", fn.at("name")},
+            {"description", fn.contains("description") ? fn.at("description") : json("")},
+            {"parameters", fn.contains("parameters") ? fn.at("parameters") : json::object()},
+        }}};
+    };
+    auto check_discovery = [&](const std::string & text, size_t offset, const json & names, const json & catalog) {
+        const auto begin = text.find(result_begin, offset);
+        const auto end = text.find(result_end, begin);
+        check(begin != std::string::npos && end != std::string::npos, "structured discovery result missing");
+        check(json::parse(text.substr(begin + result_begin.size(), end - begin - result_begin.size())) == json{{"tools", names}},
+              "discovery JSON must contain only the returned tool names");
+        const auto block = text.find(tools_begin, offset);
+        const auto block_end = text.find(tools_end, block);
+        check(block != std::string::npos && block_end != std::string::npos, "cumulative tool catalog missing");
+        check(end + result_end.size() == block, "declare the native tool catalog immediately after the result");
+        check(read_tools(text, offset) == catalog, "catalog missing tools, duplicated tools or incorrect schema");
+        check(text.substr(block_end + tools_end.size()) == settings, "repeat native settings without an artificial INST block");
+    };
+    auto expected_catalog = read_tools(normal, 0);
+    for (const auto & tool : blocks.at("web1")) {
+        expected_catalog.push_back(native_decl(tool));
     }
+    check_discovery(mcp_prompt, normal.size(), json::array({"mcp__websearch.search"}), expected_catalog);
     const std::string mcp_call = R"([TOOL_CALLS]mcp__websearch.search[ARGS]{"query":"test"})";
     check(accepts(mcp_session.grammar(), mcp_call), "lazy grammar rejects valid namespaced tool");
     check(!accepts(mcp_session.grammar(), R"([TOOL_CALLS]functions.mcp__websearch.search[ARGS]{"query":"test"})"),
@@ -211,12 +190,6 @@ int main() try {
     const auto mcp_item = server_task_build_response_function_call(mcp_parsed.tool_calls[0], "completed");
     check(mcp_item.at("namespace") == "mcp__websearch" && mcp_item.at("name") == "search", "Responses namespace roundtrip");
     check(json::parse(mcp_item.at("arguments").get<std::string>()).at("query") == "test", "MCP argument roundtrip");
-
-    auto legacy_mcp = mcp;
-    legacy_mcp["chat_template_kwargs"]["nemochonk_native_deferred_tools"] = false;
-    const auto legacy_mcp_session = request(opt, legacy_mcp);
-    check(legacy_mcp_session.prompt().str().find("[AVAILABLE_TOOLS]", normal.size()) == std::string::npos, "legacy A/B mode renders a native discovery block");
-    check(legacy_mcp_session.grammar() == mcp_session.grammar(), "native discovery changed the allowed tool grammar");
 
     // A later search must not alter an earlier discovery or inject a future tool.
     auto second_mcp = mcp;
@@ -237,58 +210,25 @@ int main() try {
           "compaction invalidated native discovery prefix");
     check(compact_mcp_session.grammar().empty(), "compaction enabled deferred tool grammar");
 
-    // A snapshot is chronological, cumulative and deduplicated; only the declaration
-    // grows compared with after-json-settings-inst. Never leak a future search.
-    auto snapshot_mcp = mcp;
-    snapshot_mcp["chat_template_kwargs"]["nemochonk_deferred_tools_placement"] = "after-json-snapshot";
-    const auto snapshot_session = request(opt, snapshot_mcp);
-    const auto snapshot_prompt = snapshot_session.prompt().str();
-    check(snapshot_prompt.compare(0, normal.size(), normal) == 0, "snapshot invalidated initial prefix");
-    check(snapshot_session.grammar() == mcp_session.grammar(), "snapshot changed tool grammar");
-    auto read_tools = [](const std::string & text, size_t offset) {
-        const std::string start = "[AVAILABLE_TOOLS]";
-        const auto begin = text.find(start, offset);
-        const auto end = text.find("[/AVAILABLE_TOOLS]", begin);
-        check(begin != std::string::npos && end != std::string::npos, "snapshot declaration missing");
-        return json::parse(text.substr(begin + start.size(), end - begin - start.size()));
-    };
-    auto expected_snapshot = read_tools(normal, 0);
-    for (const auto & tool : read_tools(mcp_prompt, normal.size())) {
-        expected_snapshot.push_back(tool);
+    // Keep every previously declared tool, never reveal future tools, and deduplicate
+    // repeated discoveries without changing the historical prefix.
+    const auto second_converted = server_chat_convert_responses_to_chatcmpl(second_mcp);
+    for (const auto & tool : second_converted.at("__llamacpp_responses_deferred_tool_blocks").at("web2")) {
+        expected_catalog.push_back(native_decl(tool));
     }
-    check(read_tools(snapshot_prompt, normal.size()) == expected_snapshot, "snapshot missing initial or discovered tools");
-    auto reference_mcp = mcp;
-    reference_mcp["chat_template_kwargs"]["nemochonk_deferred_tools_placement"] = "after-json-settings-inst";
-    const auto reference_prompt = request(opt, reference_mcp).prompt().str();
-    const auto snapshot_block_begin = snapshot_prompt.find("[AVAILABLE_TOOLS]", normal.size());
-    const auto reference_block_begin = reference_prompt.find("[AVAILABLE_TOOLS]", normal.size());
-    const auto snapshot_block_end = snapshot_prompt.find("[/AVAILABLE_TOOLS]", snapshot_block_begin);
-    const auto reference_block_end = reference_prompt.find("[/AVAILABLE_TOOLS]", reference_block_begin);
-    check(snapshot_prompt.substr(0, snapshot_block_begin) == reference_prompt.substr(0, reference_block_begin) &&
-          snapshot_prompt.substr(snapshot_block_end) == reference_prompt.substr(reference_block_end),
-          "snapshot changed something other than the discovery declaration");
-
-    auto snapshot_second = second_mcp;
-    snapshot_second["chat_template_kwargs"]["nemochonk_deferred_tools_placement"] = "after-json-snapshot";
-    const auto snapshot_second_session = request(opt, snapshot_second);
-    const auto snapshot_second_prompt = snapshot_second_session.prompt().str();
-    check(snapshot_second_prompt.compare(0, snapshot_prompt.size(), snapshot_prompt) == 0, "later discovery invalidated earlier snapshot");
-    check(snapshot_second_session.grammar() == second_mcp_session.grammar(), "cumulative snapshot changed tool grammar");
-    for (const auto & tool : read_tools(second_mcp_prompt, mcp_prompt.size())) {
-        expected_snapshot.push_back(tool);
-    }
-    check(read_tools(snapshot_second_prompt, snapshot_prompt.size()) == expected_snapshot, "snapshot lost earlier tools");
-
-    auto repeat_snapshot = snapshot_second;
+    check_discovery(second_mcp_prompt, mcp_prompt.size(), json::array({"mcp__fetch.fetch"}), expected_catalog);
+    auto repeat_snapshot = second_mcp;
     auto repeat_call = mcp["input"].at(mcp["input"].size() - 2);
     auto repeat_output = mcp["input"].back();
     repeat_call["call_id"] = "web3";
     repeat_output["call_id"] = "web3";
     repeat_snapshot["input"].push_back(repeat_call);
     repeat_snapshot["input"].push_back(repeat_output);
-    const auto repeat_prompt = request(opt, repeat_snapshot).prompt().str();
-    check(repeat_prompt.compare(0, snapshot_second_prompt.size(), snapshot_second_prompt) == 0, "repeat discovery changed earlier snapshot");
-    check(read_tools(repeat_prompt, snapshot_second_prompt.size()) == expected_snapshot, "repeat discovery duplicated tools");
+    const auto repeat_session = request(opt, repeat_snapshot);
+    const auto repeat_prompt = repeat_session.prompt().str();
+    check(repeat_prompt.compare(0, second_mcp_prompt.size(), second_mcp_prompt) == 0, "repeat discovery changed earlier snapshot");
+    check_discovery(repeat_prompt, second_mcp_prompt.size(), json::array({"mcp__websearch.search"}), expected_catalog);
+    check(repeat_session.grammar() == second_mcp_session.grammar(), "repeat discovery changed allowed grammar");
     auto compact_snapshot = repeat_snapshot;
     compact_snapshot["input"].push_back(json{{"type", "compaction_trigger"}});
     compact_snapshot["tool_choice"] = "none";

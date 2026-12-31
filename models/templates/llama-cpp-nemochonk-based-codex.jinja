@@ -69,53 +69,21 @@
 {%- endmacro -%}
 
 {%- macro tool_result(result, state) -%}
-    {%- if nemochonk_native_deferred_tools | default(true) and nemochonk_deferred_tool_blocks is defined and result.tool_call_id and result.tool_call_id in nemochonk_deferred_tool_blocks -%}
-        {%- set placement = nemochonk_deferred_tools_placement | default('before') -%}
-        {%- if placement == 'before' -%}
-            {{- available_tools(nemochonk_deferred_tool_blocks[result.tool_call_id]) -}}
-            {{- '[TOOL_RESULTS]Tool search completed. The newly declared functions are now available in addition to the earlier tools. Call a returned function directly using its exact name and argument schema.[/TOOL_RESULTS]' -}}
-        {%- elif placement in ['after-json', 'after-json-full', 'before-json', 'after-json-inst', 'after-json-settings-inst', 'after-json-snapshot'] -%}
-            {%- if placement == 'before-json' -%}
-                {{- available_tools(nemochonk_deferred_tool_blocks[result.tool_call_id]) -}}
+    {%- if nemochonk_deferred_tool_blocks is defined and result.tool_call_id and result.tool_call_id in nemochonk_deferred_tool_blocks -%}
+        {%- set discovered = nemochonk_deferred_tool_blocks[result.tool_call_id] -%}
+        {{- '[TOOL_RESULTS]' -}}
+        {{- {'tools': discovered | map(attribute='function') | map(attribute='name') | list} | tojson -}}
+        {{- '[/TOOL_RESULTS]' -}}
+        {#- A complete native tool catalog, accumulated only up to this result.
+            Keep the first definition of a name, as in the Responses parser.
+            Never rewrite earlier declarations or reveal future discoveries. -#}
+        {%- for tool in discovered -%}
+            {%- if tool.function.name not in (state.catalog | map(attribute='function') | map(attribute='name') | list) -%}
+                {%- set state.catalog = state.catalog + [tool] -%}
             {%- endif -%}
-            {{- '[TOOL_RESULTS]' -}}
-            {%- if placement == 'after-json-full' -%}
-                {{- content(result, namespace(text=false)) -}}
-            {%- else -%}
-                {{- {'tools': nemochonk_deferred_tool_blocks[result.tool_call_id] | map(attribute='function') | map(attribute='name') | list} | tojson -}}
-            {%- endif -%}
-            {{- '[/TOOL_RESULTS]' -}}
-            {%- if placement == 'after-json-snapshot' -%}
-                {#- Accumulate only tools revealed at or before this result, never future discoveries.
-                    Keep the first definition of a name, as in the Responses parser. -#}
-                {%- for discovered in nemochonk_deferred_tool_blocks[result.tool_call_id] -%}
-                    {%- if discovered.function.name not in (state.catalog | map(attribute='function') | map(attribute='name') | list) -%}
-                        {%- set state.catalog = state.catalog + [discovered] -%}
-                    {%- endif -%}
-                {%- endfor -%}
-                {{- available_tools(state.catalog) -}}
-            {%- elif placement != 'before-json' -%}
-                {{- available_tools(nemochonk_deferred_tool_blocks[result.tool_call_id]) -}}
-            {%- endif -%}
-            {%- if placement in ['after-json-settings-inst', 'after-json-snapshot'] -%}
-                {{- model_settings() -}}
-            {%- endif -%}
-            {%- if placement in ['after-json-inst', 'after-json-settings-inst', 'after-json-snapshot'] -%}
-                {{- '[INST]Continue the original request using the newly available tools.[/INST]' -}}
-            {%- endif -%}
-        {%- elif placement in ['after', 'after-guided', 'inst'] -%}
-            {{- '[TOOL_RESULTS]Tool search completed. The following functions are now available in addition to the earlier tools. Call a returned function directly using its exact name and argument schema.' -}}
-            {%- if placement == 'after-guided' -%}
-                {{- ' Every function call, including the first call immediately after the tool declaration, must begin with the bracketed TOOL_CALLS special control token, then the exact function name, then the ARGS special control token and its JSON arguments. Never emit a bare function name or print a function call as ordinary reply text.' -}}
-            {%- endif -%}
-            {{- '[/TOOL_RESULTS]' -}}
-            {{- available_tools(nemochonk_deferred_tool_blocks[result.tool_call_id]) -}}
-            {%- if placement == 'inst' -%}
-                {{- '[INST]Continue the original request using the newly available tools.[/INST]' -}}
-            {%- endif -%}
-        {%- else -%}
-            {{- raise_exception('Unsupported NemoChonk deferred tool placement') -}}
-        {%- endif -%}
+        {%- endfor -%}
+        {{- available_tools(state.catalog) -}}
+        {{- model_settings() -}}
     {%- else -%}
         {{- '[TOOL_RESULTS]' + content(result, namespace(text=false)) + '[/TOOL_RESULTS]' -}}
     {%- endif -%}

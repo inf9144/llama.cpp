@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Compare deferred MCP tool selection using a running NemoChonk server.
+"""Regression test for production NemoChonk deferred MCP tool selection.
 
-No returned tool is executed; the synthetic discovery schemas are the same in
-all cases. Only the format used to present them to the model changes.
+No returned tool is executed. The optional static control exposes the same
+synthetic tool schemas in the original declaration instead of via discovery.
 """
 from __future__ import annotations
 
@@ -74,12 +74,6 @@ def payload(case, seed, args):
         "extra_params": {"temperature": args.temperature, "seed": seed, "cache_prompt": True,
                          "reasoning_budget_tokens": args.reasoning_tokens},
     }
-    if case != "static":
-        native = case != "legacy"
-        result["chat_template_kwargs"] = {"nemochonk_native_deferred_tools": native}
-        if native:
-            result["chat_template_kwargs"]["nemochonk_deferred_tools_placement"] = case.removeprefix("native-")
-
     return result
 
 
@@ -137,8 +131,8 @@ def main():
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--model", default="llama-cpp")
     parser.add_argument("--trials", type=int, default=5)
-    parser.add_argument("--cases", nargs="+", choices=("static", "legacy", "native-after", "native-after-guided", "native-after-json", "native-after-json-full", "native-before-json", "native-after-json-inst", "native-after-json-settings-inst", "native-after-json-snapshot", "native-before", "native-inst"),
-                        default=["native-after-json-snapshot"])
+    parser.add_argument("--cases", nargs="+", choices=("static", "native"),
+                        default=["native"])
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--max-tokens", type=int, default=768)
