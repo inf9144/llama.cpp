@@ -146,7 +146,7 @@ int main() try {
     const std::string result_end = "[/TOOL_RESULTS]";
     check(mcp_prompt.size() >= result_end.size() && mcp_prompt.compare(mcp_prompt.size() - result_end.size(), result_end.size(), result_end) == 0,
           "default native discovery must end in the normal tool-result delimiter");
-    for (const auto & placement : {std::pair<const char *, const char *>{"after", "[/AVAILABLE_TOOLS]"}, {"after-guided", "[/AVAILABLE_TOOLS]"}, {"inst", "[/INST]"}}) {
+    for (const auto & placement : {std::pair<const char *, const char *>{"after", "[/AVAILABLE_TOOLS]"}, {"after-guided", "[/AVAILABLE_TOOLS]"}, {"after-json", "[/AVAILABLE_TOOLS]"}, {"after-json-full", "[/AVAILABLE_TOOLS]"}, {"inst", "[/INST]"}}) {
         auto alternative = mcp;
         alternative["chat_template_kwargs"]["nemochonk_deferred_tools_placement"] = placement.first;
         const auto session = request(opt, alternative);
@@ -158,6 +158,22 @@ int main() try {
         check(session.grammar() == mcp_session.grammar(), "native discovery variant changed grammar");
         if (std::string(placement.first) == "after-guided") {
             check(text.find("Every function call, including the first call") != std::string::npos, "missing explicit wire-format guidance");
+        }
+        if (std::string(placement.first) == "after-json" || std::string(placement.first) == "after-json-full") {
+            const std::string result_begin = "[TOOL_RESULTS]";
+            const auto begin = text.find(result_begin, normal.size());
+            const auto end = text.find(result_end, begin);
+            check(begin != std::string::npos && end != std::string::npos, "missing structured discovery result");
+            const auto result = text.substr(begin + result_begin.size(), end - begin - result_begin.size());
+            const auto parsed_result = json::parse(result);
+            if (std::string(placement.first) == "after-json") {
+                check(parsed_result == json{{"tools", json::array({"mcp__websearch.search"})}}, "unexpected compact discovery JSON");
+            } else {
+                check(result == converted.at("messages").back().at("content").get<std::string>(),
+                      "full result differs from existing Responses tool output");
+            }
+            check(text.substr(end + result_end.size()) == mcp_prompt.substr(mcp_block, mcp_block_end + std::string("[/AVAILABLE_TOOLS]").size() - mcp_block),
+                  "structured result changed native tool declaration");
         }
     }
     const std::string mcp_call = R"([TOOL_CALLS]mcp__websearch.search[ARGS]{"query":"test"})";

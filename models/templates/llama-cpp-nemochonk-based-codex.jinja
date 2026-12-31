@@ -56,6 +56,15 @@
         {%- if placement == 'before' -%}
             {{- available_tools(nemochonk_deferred_tool_blocks[result.tool_call_id]) -}}
             {{- '[TOOL_RESULTS]Tool search completed. The newly declared functions are now available in addition to the earlier tools. Call a returned function directly using its exact name and argument schema.[/TOOL_RESULTS]' -}}
+        {%- elif placement in ['after-json', 'after-json-full'] -%}
+            {{- '[TOOL_RESULTS]' -}}
+            {%- if placement == 'after-json' -%}
+                {{- {'tools': nemochonk_deferred_tool_blocks[result.tool_call_id] | map(attribute='function') | map(attribute='name') | list} | tojson -}}
+            {%- else -%}
+                {{- content(result, namespace(text=false)) -}}
+            {%- endif -%}
+            {{- '[/TOOL_RESULTS]' -}}
+            {{- available_tools(nemochonk_deferred_tool_blocks[result.tool_call_id]) -}}
         {%- elif placement in ['after', 'after-guided', 'inst'] -%}
             {{- '[TOOL_RESULTS]Tool search completed. The following functions are now available in addition to the earlier tools. Call a returned function directly using its exact name and argument schema.' -}}
             {%- if placement == 'after-guided' -%}
