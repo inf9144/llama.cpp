@@ -146,7 +146,7 @@ int main() try {
     const std::string result_end = "[/TOOL_RESULTS]";
     check(mcp_prompt.size() >= result_end.size() && mcp_prompt.compare(mcp_prompt.size() - result_end.size(), result_end.size(), result_end) == 0,
           "default native discovery must end in the normal tool-result delimiter");
-    for (const auto & placement : {std::pair<const char *, const char *>{"after", "[/AVAILABLE_TOOLS]"}, {"after-guided", "[/AVAILABLE_TOOLS]"}, {"after-json", "[/AVAILABLE_TOOLS]"}, {"after-json-full", "[/AVAILABLE_TOOLS]"}, {"before-json", "[/TOOL_RESULTS]"}, {"after-json-inst", "[/INST]"}, {"inst", "[/INST]"}}) {
+    for (const auto & placement : {std::pair<const char *, const char *>{"after", "[/AVAILABLE_TOOLS]"}, {"after-guided", "[/AVAILABLE_TOOLS]"}, {"after-json", "[/AVAILABLE_TOOLS]"}, {"after-json-full", "[/AVAILABLE_TOOLS]"}, {"before-json", "[/TOOL_RESULTS]"}, {"after-json-inst", "[/INST]"}, {"after-json-settings-inst", "[/INST]"}, {"inst", "[/INST]"}}) {
         auto alternative = mcp;
         alternative["chat_template_kwargs"]["nemochonk_deferred_tools_placement"] = placement.first;
         const auto session = request(opt, alternative);
@@ -160,7 +160,7 @@ int main() try {
             check(text.find("Every function call, including the first call") != std::string::npos, "missing explicit wire-format guidance");
         }
         const std::string mode = placement.first;
-        if (mode == "after-json" || mode == "after-json-full" || mode == "before-json" || mode == "after-json-inst") {
+        if (mode == "after-json" || mode == "after-json-full" || mode == "before-json" || mode == "after-json-inst" || mode == "after-json-settings-inst") {
             const std::string result_begin = "[TOOL_RESULTS]";
             const auto begin = text.find(result_begin, normal.size());
             const auto end = text.find(result_end, begin);
@@ -184,9 +184,17 @@ int main() try {
             } else {
                 check(end + result_end.size() == block, "after-json must declare tools immediately after the result");
             }
-            if (mode == "after-json-inst") {
-                check(text.substr(block_end + block_suffix) == "[INST]Continue the original request using the newly available tools.[/INST]",
-                      "after-json-inst must append the normal continuation instruction");
+            if (mode == "after-json-inst" || mode == "after-json-settings-inst") {
+                std::string expected_tail;
+                if (mode == "after-json-settings-inst") {
+                    const auto settings_begin = normal.find("[MODEL_SETTINGS]");
+                    const auto settings_end = normal.find("[/MODEL_SETTINGS]", settings_begin);
+                    check(settings_begin != std::string::npos && settings_end != std::string::npos, "missing initial model settings");
+                    expected_tail = normal.substr(settings_begin, settings_end + std::string("[/MODEL_SETTINGS]").size() - settings_begin);
+                }
+                expected_tail += "[INST]Continue the original request using the newly available tools.[/INST]";
+                check(text.substr(block_end + block_suffix) == expected_tail,
+                      "invalid continuation instruction or model settings");
             }
         }
     }

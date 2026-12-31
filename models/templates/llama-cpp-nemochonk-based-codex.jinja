@@ -50,13 +50,31 @@
     {%- endif -%}
 {%- endmacro -%}
 
+{%- macro model_settings() -%}
+    {%- set effort = reasoning_effort | default('high', true) -%}
+    {%- if effort in ['none', 'off', 'minimal', 'low'] -%}
+        {%- set effort = 'low' -%}
+    {%- elif effort in ['medium', 'high'] -%}
+        {%- set effort = 'high' -%}
+    {%- elif effort in ['xhigh', 'max', 'ultra'] -%}
+        {%- set effort = 'max' -%}
+    {%- else -%}
+        {{- raise_exception('Unsupported reasoning_effort for NemoChonk') -}}
+    {%- endif -%}
+    {%- set settings = {'reasoning_effort': effort} -%}
+    {%- if json_schema is defined and json_schema is not none -%}
+        {%- set settings = {'json_schema': json_schema, 'reasoning_effort': effort} -%}
+    {%- endif -%}
+    {{- '[MODEL_SETTINGS]' + (settings | tojson) + '[/MODEL_SETTINGS]' -}}
+{%- endmacro -%}
+
 {%- macro tool_result(result) -%}
     {%- if nemochonk_native_deferred_tools | default(true) and nemochonk_deferred_tool_blocks is defined and result.tool_call_id and result.tool_call_id in nemochonk_deferred_tool_blocks -%}
         {%- set placement = nemochonk_deferred_tools_placement | default('before') -%}
         {%- if placement == 'before' -%}
             {{- available_tools(nemochonk_deferred_tool_blocks[result.tool_call_id]) -}}
             {{- '[TOOL_RESULTS]Tool search completed. The newly declared functions are now available in addition to the earlier tools. Call a returned function directly using its exact name and argument schema.[/TOOL_RESULTS]' -}}
-        {%- elif placement in ['after-json', 'after-json-full', 'before-json', 'after-json-inst'] -%}
+        {%- elif placement in ['after-json', 'after-json-full', 'before-json', 'after-json-inst', 'after-json-settings-inst'] -%}
             {%- if placement == 'before-json' -%}
                 {{- available_tools(nemochonk_deferred_tool_blocks[result.tool_call_id]) -}}
             {%- endif -%}
@@ -70,7 +88,10 @@
             {%- if placement != 'before-json' -%}
                 {{- available_tools(nemochonk_deferred_tool_blocks[result.tool_call_id]) -}}
             {%- endif -%}
-            {%- if placement == 'after-json-inst' -%}
+            {%- if placement == 'after-json-settings-inst' -%}
+                {{- model_settings() -}}
+            {%- endif -%}
+            {%- if placement in ['after-json-inst', 'after-json-settings-inst'] -%}
                 {{- '[INST]Continue the original request using the newly available tools.[/INST]' -}}
             {%- endif -%}
         {%- elif placement in ['after', 'after-guided', 'inst'] -%}
@@ -105,21 +126,7 @@
         {%- if ns.first_user -%}
             {%- set ns.first_user = false -%}
             {{- available_tools(tools) -}}
-            {%- set effort = reasoning_effort | default('high', true) -%}
-            {%- if effort in ['none', 'off', 'minimal', 'low'] -%}
-                {%- set effort = 'low' -%}
-            {%- elif effort in ['medium', 'high'] -%}
-                {%- set effort = 'high' -%}
-            {%- elif effort in ['xhigh', 'max', 'ultra'] -%}
-                {%- set effort = 'max' -%}
-            {%- else -%}
-                {{- raise_exception('Unsupported reasoning_effort for NemoChonk') -}}
-            {%- endif -%}
-            {%- set settings = {'reasoning_effort': effort} -%}
-            {%- if json_schema is defined and json_schema is not none -%}
-                {%- set settings = {'json_schema': json_schema, 'reasoning_effort': effort} -%}
-            {%- endif -%}
-            {{- '[MODEL_SETTINGS]' + (settings | tojson) + '[/MODEL_SETTINGS]' -}}
+            {{- model_settings() -}}
         {%- endif -%}
         {%- if first %}{{ '[INST]' }}{% endif -%}
         {{- content(message, ns) -}}
