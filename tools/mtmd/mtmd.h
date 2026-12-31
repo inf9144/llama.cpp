@@ -387,6 +387,13 @@ MTMD_API int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk
 // returns 1 on generic error
 MTMD_API int32_t mtmd_batch_encode(mtmd_batch * batch);
 
+// Encode a prepared vision batch using a temporary GPU projector, materialize its
+// output in host RAM, and release the accelerator before returning. The original
+// context remains on CPU; on failure its normal encode path is still available.
+MTMD_API int32_t mtmd_batch_encode_on_device(mtmd_batch * batch, const char * mmproj_fname,
+                                            struct mtmd_context_params params, ggml_backend_dev_t device);
+
+
 // get the output on the host, valid until the batch is modified or freed
 MTMD_API float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * chunk);
 

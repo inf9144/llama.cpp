@@ -641,7 +641,9 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
             backends.output_size = std::max(backends.output_size, ggml_backend_buft_get_alloc_size(backends.bufts.front(), out));
         }
     }
-    ggml_backend_sched_reserve(backends.sched.get(), gf);
+    if (!ggml_backend_sched_reserve(backends.sched.get(), gf)) {
+        throw std::runtime_error("failed to reserve projector compute buffers");
+    }
     backends.last_graph_sig = 0;
 
     const int n_splits = ggml_backend_sched_get_n_splits(backends.sched.get());

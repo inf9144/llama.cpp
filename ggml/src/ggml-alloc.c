@@ -501,6 +501,11 @@ struct ggml_gallocr_buf_pool {
     struct vbuffer ** buffers; // [n_buffers]
     int n_buffers;
     uint64_t gen; // incremented when an allocator reallocates a buffer, or resets a buffer whose reset frees tensor state
+    // A synchronized caller may temporarily release one device's transient compute reserve.
+    bool suspended;
+    int suspended_id;
+    int suspended_n_chunks;
+    size_t suspended_sizes[GGML_VBUFFER_MAX_CHUNKS];
 };
 
 struct ggml_gallocr {
@@ -612,7 +617,63 @@ bool ggml_gallocr_buf_pool_shared(ggml_gallocr_t galloc) {
 }
 
 bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc) {
-    return galloc->alloc_gen == galloc->pool->gen;
+    return !galloc->pool->suspended && galloc->alloc_gen == galloc->pool->gen;
+}
+
+size_t ggml_gallocr_suspend_buffer(ggml_gallocr_t galloc, int buffer_id) {
+    struct ggml_gallocr_buf_pool * pool = galloc->pool;
+    if (pool->suspended || buffer_id < 0 || buffer_id >= galloc->n_buffers || !pool->buffers[buffer_id]) {
+        return 0;
+    }
+    struct vbuffer * old = pool->buffers[buffer_id];
+    const size_t size = ggml_vbuffer_size(old);
+    if (!size) {
+        return 0;
+    }
+    pool->suspended_id = buffer_id;
+    pool->suspended_n_chunks = 0;
+    for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS && old->chunks[c]; ++c) {
+        pool->suspended_sizes[c] = ggml_backend_buffer_get_size(old->chunks[c]);
+        pool->suspended_n_chunks++;
+    }
+    for (int i = 0; i < pool->n_buffers; ++i) {
+        if (pool->buffers[i] == old) {
+            pool->buffers[i] = NULL;
+        }
+    }
+    pool->suspended = true;
+    pool->gen++; // invalidate all graph allocations sharing this pool
+    ggml_vbuffer_free(old);
+    return size;
+}
+
+bool ggml_gallocr_resume_buffer(ggml_gallocr_t galloc) {
+    struct ggml_gallocr_buf_pool * pool = galloc->pool;
+    if (!pool->suspended) {
+        return true;
+    }
+    const ggml_backend_buffer_type_t buft = galloc->bufts[pool->suspended_id];
+    struct vbuffer * restored = calloc(1, sizeof(struct vbuffer));
+    if (!restored) {
+        return false;
+    }
+    for (int c = 0; c < pool->suspended_n_chunks; ++c) {
+        restored->chunks[c] = ggml_backend_buft_alloc_buffer(buft, pool->suspended_sizes[c]);
+        if (!restored->chunks[c]) {
+            ggml_vbuffer_free(restored);
+            return false; // leave the loan suspended so that the caller can retry
+        }
+        ggml_backend_buffer_set_usage(restored->chunks[c], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+    }
+    for (int i = 0; i < pool->n_buffers; ++i) {
+        if (galloc->bufts[i] == buft) {
+            GGML_ASSERT(!pool->buffers[i]);
+            pool->buffers[i] = restored;
+        }
+    }
+    pool->suspended = false;
+    pool->gen++;
+    return true;
 }
 
 void ggml_gallocr_free(ggml_gallocr_t galloc) {
@@ -892,6 +953,9 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
 
 static bool ggml_gallocr_reserve_n_impl(
         ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, bool no_alloc) {
+    if (galloc->pool->suspended) {
+        return false;
+    }
     size_t min_hash_size = graph->n_nodes + graph->n_leafs;
     // add 25% margin to avoid hash collisions
     min_hash_size += min_hash_size / 4;
@@ -1139,6 +1203,9 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 }
 
 bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    if (galloc->pool->suspended) {
+        return false;
+    }
     if (ggml_gallocr_needs_realloc(galloc, graph)) {
         if (galloc->n_buffers == 1) {
 #ifndef NDEBUG

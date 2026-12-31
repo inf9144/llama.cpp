@@ -397,6 +397,18 @@ extern "C" {
     // The correct way to use this API is to discard the deallocated tensors and create new ones.
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
 
+    // The caller must synchronize and reset every scheduler sharing this compute pool first.
+    GGML_API size_t ggml_backend_sched_suspend_buffer(ggml_backend_sched_t sched, ggml_backend_t backend);
+    GGML_API bool   ggml_backend_sched_resume_buffer(ggml_backend_sched_t sched);
+
+    struct ggml_backend_sched_replan_stats {
+        uint64_t count;
+        uint64_t growth_count;
+        uint64_t elapsed_us;
+    };
+    GGML_API struct ggml_backend_sched_replan_stats ggml_backend_sched_get_replan_stats(ggml_backend_sched_t sched);
+
+
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
 

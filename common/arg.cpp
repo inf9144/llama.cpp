@@ -954,7 +954,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     postprocess_cpu_params(params.speculative.draft.cpuparams_batch, &params.cpuparams_batch);
 
     // default the mmproj device to the global device selection if not set explicitly with -mmdev
-    if (params.mmproj_use_gpu && params.mmproj_device == nullptr && !params.devices.empty()) {
+    if (params.mmproj_use_gpu && !params.mmproj_offload_dynamic && params.mmproj_device == nullptr && !params.devices.empty()) {
         params.mmproj_device = params.devices.front();
         params.mmproj_use_gpu = params.mmproj_device != nullptr;
     }
@@ -2738,6 +2738,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.mmproj_use_gpu = value;
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_OFFLOAD"));
+    add_opt(common_arg(
+        {"--mmproj-offload-dynamic"},
+        "temporarily offload vision encoding to a GPU if it fits; keep the projector on CPU between images",
+        [](common_params & params) {
+            params.mmproj_offload_dynamic = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_OFFLOAD_DYNAMIC"));
+    add_opt(common_arg(
+        {"--mmproj-dynamic-reserve-mib"}, "MiB",
+        string_format("free GPU memory to leave during dynamic vision encoding (default: %d)", params.mmproj_dynamic_reserve_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("mmproj dynamic reserve must be non-negative");
+            }
+            params.mmproj_dynamic_reserve_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         // note: "-mmdev" must sort after "--rpc" in the preset map, else RPC devices are not registered yet
         {"-mmdev", "--mmproj-device"}, "DEVICE",

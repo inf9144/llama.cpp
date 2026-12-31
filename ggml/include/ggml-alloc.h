@@ -81,6 +81,12 @@ GGML_API ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent);
 // false if not allocated yet, or if an allocator that uses the same buffers reallocated them (or reset them, when the reset frees tensor state) since
 GGML_API bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc);
 
+// Release one shared compute reserve after all users synchronize and discard their graphs.
+// Resume restores the same chunk capacities; on failure the pool remains suspended.
+GGML_API size_t ggml_gallocr_suspend_buffer(ggml_gallocr_t galloc, int buffer_id);
+GGML_API bool   ggml_gallocr_resume_buffer(ggml_gallocr_t galloc);
+
+
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context
 

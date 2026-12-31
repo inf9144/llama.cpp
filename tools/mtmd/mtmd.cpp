@@ -5045,6 +5045,53 @@ int32_t mtmd_batch_encode(mtmd_batch * batch) {
     }
 }
 
+int32_t mtmd_batch_encode_on_device(mtmd_batch * batch, const char * mmproj_fname,
+                                    struct mtmd_context_params params, ggml_backend_dev_t device) {
+    std::lock_guard<std::mutex> lock(batch->ctx->compute_mutex);
+    batch->encoded = false;
+    if (!device || !batch->ctx->models.v || batch->ctx->models.a || batch->ctx->models.gen_a ||
+            batch->entries.empty() || !std::all_of(batch->entries.begin(), batch->entries.end(),
+                [](const mtmd_input_chunk * chunk) { return chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE; })) {
+        return 1;
+    }
+
+    try {
+        params.use_gpu = true;
+        params.device = device;
+        params.warmup = false;
+        params.media_marker = batch->ctx->media_marker.c_str();
+        params.image_marker = nullptr;
+        params.progress_callback = nullptr;
+        params.progress_callback_user_data = nullptr;
+        mtmd::context_ptr gpu(mtmd_init_from_file(mmproj_fname, batch->ctx->text_model, params));
+        if (!gpu) {
+            return 1;
+        }
+        mtmd_batch temporary(gpu.get());
+        temporary.entries = batch->entries;
+        const int32_t ret = mtmd_batch_encode_impl(&temporary);
+        if (ret != 0) {
+            return ret;
+        }
+
+        // Copy embeddings out before destroying the temporary device context. Only
+        // host data survives, so the LLM can reuse freed VRAM for its compute buffers.
+        temporary.output.data();
+        if (temporary.output.host.size() != batch->n_tokens() * (size_t) batch->ctx->n_embd_out()) {
+            LOG_ERR("%s: unexpected temporary embedding size\n", __func__);
+            return 1;
+        }
+        batch->output.release_buffer();
+        batch->output.host = std::move(temporary.output.host);
+        batch->output.n_elements = temporary.output.n_elements;
+        batch->encoded = true;
+        return 0;
+    } catch (const std::exception & e) {
+        LOG_WRN("%s: temporary GPU encode failed: %s\n", __func__, e.what());
+        return 1;
+    }
+}
+
 float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * chunk) {
     const int32_t offset = batch->output_offset(chunk);
     if (offset < 0) {

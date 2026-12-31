@@ -335,6 +335,17 @@ struct server_batch {
     }
 };
 
+struct server_mmproj_dynamic_plan {
+    struct candidate {
+        ggml_backend_dev_t dev;
+        size_t bytes;
+    };
+    std::vector<candidate> candidates;
+    std::string path;
+    mtmd_context_params params = {};
+    size_t reserve = 0;
+};
+
 struct server_slot {
     int id;
 
@@ -345,6 +356,7 @@ struct server_slot {
 
     // multimodal
     mtmd_context * mctx = nullptr;
+    const server_mmproj_dynamic_plan * mmproj_dynamic = nullptr;
     server_mbatch mbatch;
 
     struct tts_ctx {
@@ -887,6 +899,14 @@ struct server_slot {
                 "  graph reallocs = %10d    / %5d        (same size) / (changed size)\n",
                 llama_perf_context(ctx_tgt).n_reallocs_same, llama_perf_context(ctx_tgt).n_reallocs_diff);
 
+        for (const auto & item : { std::pair<const char *, llama_context *>{"target", ctx_tgt}, {"draft", ctx_dft} }) {
+            if (item.second) {
+                const auto replans = llama_get_sched_replan_stats(item.second);
+                SLT_INF(*this, "graph replans (%s): count=%" PRIu64 " growth=%" PRIu64 " reserve_ms=%.2f (lifetime)\n",
+                    item.first, replans.count, replans.growth_count, replans.elapsed_us/1000.0);
+            }
+        }
+
         const int32_t n_draft_total       = stats.n_draft_tokens;
         const int32_t n_draft_accepted    = stats.n_draft_accepted;
         const int32_t n_draft_verif_steps = stats.n_draft_verif_steps;
@@ -996,6 +1016,82 @@ struct server_slot {
     }
 };
 
+// Returns 0 on GPU success, 1 for CPU fallback, -1 if the LLM reserve could not be restored.
+static int encode_mtmd_dynamic(const server_slot & slot, mtmd_batch * batch) {
+    if (!slot.mmproj_dynamic || slot.mmproj_dynamic->candidates.empty()) {
+        return 1;
+    }
+    const auto & plan = *slot.mmproj_dynamic;
+    const auto start_us = ggml_time_us();
+    const server_mmproj_dynamic_plan::candidate * best = nullptr;
+    size_t best_slack = 0;
+    bool best_needs_loan = true;
+    for (const auto & candidate : plan.candidates) {
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(candidate.dev, &free, &total);
+        const size_t need = candidate.bytes + plan.reserve;
+        const size_t lend = llama_get_compute_buffer_size(slot.ctx_tgt, candidate.dev);
+        const bool needs_loan = free < need;
+        if (!total || (needs_loan && need - free > lend)) {
+            SLT_INF(slot, "mtmd dynamic: %s cannot fit (need=%.2f MiB free=%.2f MiB lendable=%.2f MiB)\n",
+                ggml_backend_dev_name(candidate.dev), need / 1048576.0, free / 1048576.0, lend / 1048576.0);
+            continue;
+        }
+        const size_t slack = needs_loan ? lend - (need - free) : free - need;
+        if (!best || (best_needs_loan && !needs_loan) || (best_needs_loan == needs_loan && slack > best_slack)) {
+            best = &candidate;
+            best_slack = slack;
+            best_needs_loan = needs_loan;
+        }
+    }
+    if (!best) {
+        SLT_INF(slot, "%s", "mtmd dynamic: no GPU fits the estimated vision batch, using CPU\n");
+        return 1;
+    }
+
+    // No target/draft graph can be in flight while an accelerator reserve is lent.
+    llama_synchronize(slot.ctx_tgt);
+    if (slot.ctx_dft) {
+        llama_synchronize(slot.ctx_dft);
+    }
+    size_t loan = 0;
+    if (best_needs_loan) {
+        loan = llama_suspend_compute_buffer(slot.ctx_tgt, best->dev);
+        if (!loan) {
+            SLT_WRN(slot, "%s", "mtmd dynamic: unable to lend compute buffer, using CPU\n");
+            return 1;
+        }
+    }
+    size_t free = 0, total = 0;
+    ggml_backend_dev_memory(best->dev, &free, &total);
+    int ret = 1;
+    const auto encode_start_us = ggml_time_us();
+    try {
+        if (free >= best->bytes + plan.reserve) {
+            SLT_INF(slot, "mtmd dynamic: %s estimated=%.2f MiB free=%.2f MiB loan=%.2f MiB\n",
+                ggml_backend_dev_name(best->dev), best->bytes / 1048576.0, free / 1048576.0, loan / 1048576.0);
+            ret = mtmd_batch_encode_on_device(batch, plan.path.c_str(), plan.params, best->dev);
+        } else {
+            SLT_INF(slot, "mtmd dynamic: %s insufficient free memory after loan (%.2f MiB), using CPU\n",
+                ggml_backend_dev_name(best->dev), free / 1048576.0);
+        }
+    } catch (const std::exception & e) {
+        SLT_WRN(slot, "mtmd dynamic: %s\n", e.what());
+    } catch (...) {
+        SLT_WRN(slot, "%s", "mtmd dynamic: unexpected GPU error\n");
+    }
+    const auto encode_end_us = ggml_time_us();
+    if (loan && !llama_resume_compute_buffer(slot.ctx_tgt)) {
+        SLT_ERR(slot, "%s", "mtmd dynamic: unable to restore LLM compute reserve; rejecting request\n");
+        return -1;
+    }
+    SLT_INF(slot, "mtmd dynamic: %s %s, encode+load=%.2f ms restore=%.2f ms total=%.2f ms\n",
+            ggml_backend_dev_name(best->dev), ret == 0 ? "GPU success" : "CPU fallback",
+            (encode_end_us - encode_start_us)/1000.0, (ggml_time_us() - encode_end_us)/1000.0,
+            (ggml_time_us() - start_us)/1000.0);
+    return ret == 0 ? 0 : 1;
+}
+
 // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
 // returns 0 on success
 static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, size_t idx) {
@@ -1031,7 +1127,12 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
 
     cache = {};
-    res = mtmd_batch_encode(mbatch.get());
+    const auto encode_start_us = ggml_time_us();
+    res = encode_mtmd_dynamic(slot, mbatch.get());
+    if (res > 0) {
+        res = mtmd_batch_encode(mbatch.get());
+    }
+    SLT_INF(slot, "mtmd batch encode ended: %.2f ms, status=%d\n", (ggml_time_us() - encode_start_us)/1000.0, res);
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
         return -1;
@@ -1096,6 +1197,7 @@ public:
     llama_model * model_tgt = nullptr;
 
     mtmd_context * mctx = nullptr;
+    server_mmproj_dynamic_plan mmproj_dynamic;
     mtmd_helper_cap mtmd_cap = {};
     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
@@ -1389,9 +1491,10 @@ private:
 
         std::string & mmproj_path = params_base.mmproj.path;
         const std::string media_marker = get_media_marker();
+        mmproj_dynamic = {};
         mtmd_context_params mparams = mtmd_context_params_default();
         if (has_mmproj) {
-            mparams.use_gpu          = params_base.mmproj_use_gpu;
+            mparams.use_gpu          = params_base.mmproj_use_gpu && !params_base.mmproj_offload_dynamic;
             mparams.device           = params_base.mmproj_device;
             mparams.print_timings    = false;
             mparams.n_threads        = params_base.cpuparams.n_threads;
@@ -1413,6 +1516,41 @@ private:
             int64_t t_start = ggml_time_us();
             mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams);
             mmproj_usage_t_us = ggml_time_us() - t_start;
+        }
+
+        // The upstream usage estimator allocates weights (without reading them) and
+        // reserves compute buffers. Measure before loading the target/draft and expert cache, not when
+        // the GPUs are already full. Estimate with warmup enabled, even if the
+        // temporary encoder will skip it.
+        if (has_mmproj && params_base.mmproj_offload_dynamic) {
+            mmproj_dynamic.reserve = (size_t) params_base.mmproj_dynamic_reserve_mib * 1024 * 1024;
+            auto estimate = [&](ggml_backend_dev_t dev) {
+                if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    return;
+                }
+                auto gpu_params = mparams;
+                gpu_params.use_gpu = true;
+                gpu_params.device = dev;
+                gpu_params.warmup = true;
+                const auto usage = mtmd_get_memory_usage(mmproj_path.c_str(), gpu_params);
+                const auto it = usage.backend_mem_usage.find(dev);
+                if (it != usage.backend_mem_usage.end() && it->second > 0) {
+                    mmproj_dynamic.candidates.push_back({dev, it->second});
+                    SRV_INF("mtmd dynamic: %s vision estimate %.2f MiB, reserve %.2f MiB\n",
+                        ggml_backend_dev_name(dev), it->second / 1048576.0, mmproj_dynamic.reserve / 1048576.0);
+                }
+            };
+            if (params_base.mmproj_device) {
+                estimate(params_base.mmproj_device);
+            } else if (!params_base.devices.empty()) {
+                for (auto * dev : params_base.devices) {
+                    estimate(dev);
+                }
+            } else {
+                for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                    estimate(ggml_backend_dev_get(i));
+                }
+            }
         }
 
         // optionally fit mmproj memory usage, also read by --moe-cache-fit as its margin
@@ -1556,6 +1694,18 @@ private:
                 return false;
             }
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
+
+            // Estimates were measured before the language model occupied VRAM.
+            // Keep the final (possibly capped) CPU tokenization settings for the temporary encoder.
+            if (params_base.mmproj_offload_dynamic && mtmd_support_vision(mctx) && !mtmd_support_audio(mctx)) {
+                mmproj_dynamic.path = mmproj_path;
+                mmproj_dynamic.params = mparams;
+                mmproj_dynamic.params.progress_callback = nullptr;
+                mmproj_dynamic.params.progress_callback_user_data = nullptr;
+                mmproj_dynamic.params.media_marker = nullptr; // use the CPU context's owned marker at encode time
+            } else {
+                mmproj_dynamic = {};
+            }
 
             init_opt.video_params.fps_target = params_base.video_fps;
             init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
@@ -1738,6 +1888,7 @@ private:
             slot.n_ctx   = n_ctx_slot();
 
             slot.mctx                   = mctx;
+            slot.mmproj_dynamic         = mmproj_dynamic.candidates.empty() ? nullptr : &mmproj_dynamic;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
 
             if (has_cap_tts()) {
@@ -4928,9 +5079,13 @@ private:
                         // encode on the worker thread, so we can still handle metrics tasks
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
-                        queue_tasks.yield_to_queue([&]() {
+                        if (slot.mmproj_dynamic) {
                             res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
-                        });
+                        } else {
+                            queue_tasks.yield_to_queue([&]() {
+                                res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
+                            });
+                        }
 
                         if (res != 0) {
                             SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
@@ -5135,9 +5290,13 @@ private:
             int32_t res = 0;
             if (!slot.mbatch.contains(cur_token_idx)) {
                 // encode on the worker thread, so we can still handle metrics tasks
-                queue_tasks.yield_to_queue([&]() {
+                if (slot.mmproj_dynamic) {
                     res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
-                });
+                } else {
+                    queue_tasks.yield_to_queue([&]() {
+                        res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
+                    });
+                }
             }
 
             const int32_t n_batch_before = batch.size();

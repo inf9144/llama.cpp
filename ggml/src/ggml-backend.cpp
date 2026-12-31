@@ -1279,6 +1279,7 @@ struct ggml_backend_sched {
     size_t nodes_capacity; // size of node_backend_ids, leaf_backend_ids and their prev_ copies
 
     int debug_realloc;
+    struct ggml_backend_sched_replan_stats replan_stats;
 
     // inputs of the next split read from the backend of the current split before it computes, see ggml_backend_sched_prefetch_inputs
     ggml_backend_event_t prefetch_events[GGML_SCHED_MAX_BACKENDS]; // created on first use, NULL if the backend has no events
@@ -2226,6 +2227,8 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         // a scheduler that shares its buffers plans each new graph in buffers sized for the graphs of all its users,
         // so only a growth of the buffers is a reallocation
         const bool shared = ggml_gallocr_buf_pool_shared(sched->galloc);
+        const int64_t replan_start_us = ggml_time_us();
+        const size_t size_prev = ggml_backend_sched_get_buffers_size(sched);
         if (!shared) {
             ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
         }
@@ -2236,16 +2239,18 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             ggml_backend_synchronize(sched->backends[i]);
         }
 
-        const size_t size_prev = shared ? ggml_backend_sched_get_buffers_size(sched) : 0;
-
         if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
         }
 
-        if (shared && ggml_backend_sched_get_buffers_size(sched) > size_prev) {
+        const bool grew = ggml_backend_sched_get_buffers_size(sched) > size_prev;
+        if (shared && grew) {
             ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
         }
+        sched->replan_stats.count++;
+        sched->replan_stats.growth_count += grew;
+        sched->replan_stats.elapsed_us += ggml_time_us() - replan_start_us;
         if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             return false;
@@ -2709,6 +2714,23 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
         sched->is_reset = true;
     }
     sched->is_alloc = false;
+}
+
+size_t ggml_backend_sched_suspend_buffer(ggml_backend_sched_t sched, ggml_backend_t backend) {
+    for (int i = 0; i < sched->n_backends; ++i) {
+        if (sched->backends[i] == backend) {
+            return ggml_gallocr_suspend_buffer(sched->galloc, i);
+        }
+    }
+    return 0;
+}
+
+bool ggml_backend_sched_resume_buffer(ggml_backend_sched_t sched) {
+    return ggml_gallocr_resume_buffer(sched->galloc);
+}
+
+struct ggml_backend_sched_replan_stats ggml_backend_sched_get_replan_stats(ggml_backend_sched_t sched) {
+    return sched->replan_stats;
 }
 
 void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {

@@ -436,3 +436,38 @@ validate staged requests, the reused final seed, interruption on lost
 prefix and the original compaction path. Real model/ROCm validation of
 the progressive phase remains pending. SSD restore and image/tool image
 fixtures remain separate acceptance checks.
+
+### Vision CPU vs transient GPU + scheduler diagnostics
+
+Build `llama-server` and `test-alloc`, then run `test-alloc`.
+Use the usual production context, batch, cache and MTP configuration for both
+runs. No prompt-cache snapshot or 500k-token fill is needed.
+
+1. CPU baseline: start the normal server with `--no-mmproj-offload`, piping
+   console output to `tee /tmp/nemochonk-vision-cpu.log`.
+   Run `python scripts/moe-measure/nemochonk_vision_ab.py --label cpu --server-log /tmp/nemochonk-vision-cpu.log`.
+2. Stop the server. Replace `--no-mmproj-offload` by
+   `--mmproj-offload-dynamic`, keep other arguments unchanged, and pipe output
+   to `tee /tmp/nemochonk-vision-dynamic.log`.
+   Run `python scripts/moe-measure/nemochonk_vision_ab.py --label dynamic --server-log /tmp/nemochonk-vision-dynamic.log`.
+3. Return both handoffs. Optional `--image path` (repeatable) replaces the two
+   synthetic test images. The images themselves are not archived.
+
+Dynamic vision is experimental. It measures the projector weights/compute
+before loading the main models, keeps the CPU projector, chooses a GPU with
+enough space, and if needed temporarily releases that device's target-model
+compute reserve. It does not release KV buffers, model weights, or the
+permanent MoE cache. The GPU vision instance is destroyed before returning
+the borrowed reserve. An image which cannot fit falls back to CPU. The
+optional `--mmproj-dynamic-reserve-mib` (256 by default) is a temporary
+vision-only safety margin, not a limit on the production MoE cache.
+`--mmproj-device ROCm1` restricts the dynamic device selection to one GPU.
+
+The allocator callback logs unexpected reallocations at INFO only when their
+cumulative count reaches a power of two; DEBUG keeps individual events.
+The new graph-replan summaries count the scheduler's allocation-plan rebuilds
+(including expected topology changes) and how many increase the aggregate
+compute buffer size, separately for target and draft. Reserve time includes
+the synchronization required by the replan. These are lifetime counters, not
+request-local; compare consecutive observations. This change does not yet
+eliminate the allocator work itself.

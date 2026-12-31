@@ -653,6 +653,9 @@ struct common_params {
     // multimodal models (see tools/mtmd)
     struct common_params_model mmproj;
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
+    bool mmproj_offload_dynamic = false;         // server: temporary GPU vision context, normally CPU resident
+    int32_t mmproj_dynamic_reserve_mib = 256;    // headroom during temporary GPU encode
+
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"

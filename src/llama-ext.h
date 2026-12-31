@@ -177,6 +177,15 @@ LLAMA_API size_t llama_get_moe_cache_borrow_size(const struct llama_context * ct
 // e.g. a draft context and its target, false if the MoE cache keeps experts in them
 LLAMA_API bool llama_get_compute_shareable(const struct llama_context * ctx);
 
+// Transient compute-memory loan, for serialized GPU vision encoding. No weights or
+// KV are released. Caller must resume before inference; all saved graph allocations
+// are invalidated, including any borrowed MoE banks.
+LLAMA_API size_t llama_get_compute_buffer_size(const struct llama_context * ctx, ggml_backend_dev_t dev);
+LLAMA_API size_t llama_suspend_compute_buffer(struct llama_context * ctx, ggml_backend_dev_t dev);
+LLAMA_API bool   llama_resume_compute_buffer(struct llama_context * ctx);
+LLAMA_API struct ggml_backend_sched_replan_stats llama_get_sched_replan_stats(const struct llama_context * ctx);
+
+
 // the MoE cache layers that a device keeps in its compute buffer while only small ubatches run
 // Useful for testing purposes.
 struct llama_test_moe_cache_borrow_info {
