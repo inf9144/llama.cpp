@@ -137,8 +137,8 @@ def main():
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--model", default="llama-cpp")
     parser.add_argument("--trials", type=int, default=5)
-    parser.add_argument("--cases", nargs="+", choices=("static", "legacy", "native-after", "native-before", "native-inst"),
-                        default=["native-after", "native-before", "native-inst"])
+    parser.add_argument("--cases", nargs="+", choices=("static", "legacy", "native-after", "native-after-guided", "native-before", "native-inst"),
+                        default=["native-after", "native-after-guided"])
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--max-tokens", type=int, default=768)

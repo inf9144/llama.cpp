@@ -146,7 +146,7 @@ int main() try {
     const std::string result_end = "[/TOOL_RESULTS]";
     check(mcp_prompt.size() >= result_end.size() && mcp_prompt.compare(mcp_prompt.size() - result_end.size(), result_end.size(), result_end) == 0,
           "default native discovery must end in the normal tool-result delimiter");
-    for (const auto & placement : {std::pair<const char *, const char *>{"after", "[/AVAILABLE_TOOLS]"}, {"inst", "[/INST]"}}) {
+    for (const auto & placement : {std::pair<const char *, const char *>{"after", "[/AVAILABLE_TOOLS]"}, {"after-guided", "[/AVAILABLE_TOOLS]"}, {"inst", "[/INST]"}}) {
         auto alternative = mcp;
         alternative["chat_template_kwargs"]["nemochonk_deferred_tools_placement"] = placement.first;
         const auto session = request(opt, alternative);
@@ -156,6 +156,9 @@ int main() try {
         check(text.size() >= suffix.size() && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0,
               "native discovery variant has wrong terminal delimiter");
         check(session.grammar() == mcp_session.grammar(), "native discovery variant changed grammar");
+        if (std::string(placement.first) == "after-guided") {
+            check(text.find("Every function call, including the first call") != std::string::npos, "missing explicit wire-format guidance");
+        }
     }
     const std::string mcp_call = R"([TOOL_CALLS]mcp__websearch.search[ARGS]{"query":"test"})";
     check(accepts(mcp_session.grammar(), mcp_call), "lazy grammar rejects valid namespaced tool");
