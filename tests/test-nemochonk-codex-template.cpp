@@ -237,6 +237,65 @@ int main() try {
           "compaction invalidated native discovery prefix");
     check(compact_mcp_session.grammar().empty(), "compaction enabled deferred tool grammar");
 
+    // A snapshot is chronological, cumulative and deduplicated; only the declaration
+    // grows compared with after-json-settings-inst. Never leak a future search.
+    auto snapshot_mcp = mcp;
+    snapshot_mcp["chat_template_kwargs"]["nemochonk_deferred_tools_placement"] = "after-json-snapshot";
+    const auto snapshot_session = request(opt, snapshot_mcp);
+    const auto snapshot_prompt = snapshot_session.prompt().str();
+    check(snapshot_prompt.compare(0, normal.size(), normal) == 0, "snapshot invalidated initial prefix");
+    check(snapshot_session.grammar() == mcp_session.grammar(), "snapshot changed tool grammar");
+    auto read_tools = [](const std::string & text, size_t offset) {
+        const std::string start = "[AVAILABLE_TOOLS]";
+        const auto begin = text.find(start, offset);
+        const auto end = text.find("[/AVAILABLE_TOOLS]", begin);
+        check(begin != std::string::npos && end != std::string::npos, "snapshot declaration missing");
+        return json::parse(text.substr(begin + start.size(), end - begin - start.size()));
+    };
+    auto expected_snapshot = read_tools(normal, 0);
+    for (const auto & tool : read_tools(mcp_prompt, normal.size())) {
+        expected_snapshot.push_back(tool);
+    }
+    check(read_tools(snapshot_prompt, normal.size()) == expected_snapshot, "snapshot missing initial or discovered tools");
+    auto reference_mcp = mcp;
+    reference_mcp["chat_template_kwargs"]["nemochonk_deferred_tools_placement"] = "after-json-settings-inst";
+    const auto reference_prompt = request(opt, reference_mcp).prompt().str();
+    const auto snapshot_block_begin = snapshot_prompt.find("[AVAILABLE_TOOLS]", normal.size());
+    const auto reference_block_begin = reference_prompt.find("[AVAILABLE_TOOLS]", normal.size());
+    const auto snapshot_block_end = snapshot_prompt.find("[/AVAILABLE_TOOLS]", snapshot_block_begin);
+    const auto reference_block_end = reference_prompt.find("[/AVAILABLE_TOOLS]", reference_block_begin);
+    check(snapshot_prompt.substr(0, snapshot_block_begin) == reference_prompt.substr(0, reference_block_begin) &&
+          snapshot_prompt.substr(snapshot_block_end) == reference_prompt.substr(reference_block_end),
+          "snapshot changed something other than the discovery declaration");
+
+    auto snapshot_second = second_mcp;
+    snapshot_second["chat_template_kwargs"]["nemochonk_deferred_tools_placement"] = "after-json-snapshot";
+    const auto snapshot_second_session = request(opt, snapshot_second);
+    const auto snapshot_second_prompt = snapshot_second_session.prompt().str();
+    check(snapshot_second_prompt.compare(0, snapshot_prompt.size(), snapshot_prompt) == 0, "later discovery invalidated earlier snapshot");
+    check(snapshot_second_session.grammar() == second_mcp_session.grammar(), "cumulative snapshot changed tool grammar");
+    for (const auto & tool : read_tools(second_mcp_prompt, mcp_prompt.size())) {
+        expected_snapshot.push_back(tool);
+    }
+    check(read_tools(snapshot_second_prompt, snapshot_prompt.size()) == expected_snapshot, "snapshot lost earlier tools");
+
+    auto repeat_snapshot = snapshot_second;
+    auto repeat_call = mcp["input"].at(mcp["input"].size() - 2);
+    auto repeat_output = mcp["input"].back();
+    repeat_call["call_id"] = "web3";
+    repeat_output["call_id"] = "web3";
+    repeat_snapshot["input"].push_back(repeat_call);
+    repeat_snapshot["input"].push_back(repeat_output);
+    const auto repeat_prompt = request(opt, repeat_snapshot).prompt().str();
+    check(repeat_prompt.compare(0, snapshot_second_prompt.size(), snapshot_second_prompt) == 0, "repeat discovery changed earlier snapshot");
+    check(read_tools(repeat_prompt, snapshot_second_prompt.size()) == expected_snapshot, "repeat discovery duplicated tools");
+    auto compact_snapshot = repeat_snapshot;
+    compact_snapshot["input"].push_back(json{{"type", "compaction_trigger"}});
+    compact_snapshot["tool_choice"] = "none";
+    const auto compact_snapshot_session = request(opt, compact_snapshot);
+    check(compact_snapshot_session.prompt().str().compare(0, repeat_prompt.size(), repeat_prompt) == 0, "compaction changed cumulative snapshot");
+    check(compact_snapshot_session.grammar().empty(), "compaction enabled snapshot grammar");
+
     auto patch_session = request(opt, body);
     const std::string patch_wire = R"([TOOL_CALLS]apply_patch[ARGS]{"input":"*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch"})";
     const auto patch_msg = patch_session.finish(common_chat_input(patch_wire));
