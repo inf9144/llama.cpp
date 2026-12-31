@@ -104,6 +104,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
     bool is_compaction_request = false;
     bool responses_tool_search = false;
     std::vector<json> responses_deferred_tools;
+    json responses_deferred_tool_blocks = json::object();
     std::set<std::string> responses_deferred_tool_names;
     std::set<std::string> responses_custom_tools;
     std::set<std::string> responses_function_tools;
@@ -542,6 +543,11 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                     }
                 }
 
+                if (!discovered_tools.empty()) {
+                    // Preserve the schema at its discovery point, including repeated discoveries.
+                    responses_deferred_tool_blocks[item.at("call_id").get<std::string>()] = discovered_tools;
+                }
+
                 const json discovered_tool_context = {
                     {"deferred_tools_now_callable", !discovered_tools.empty()},
                     {"instruction",
@@ -779,6 +785,9 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
         }
         if (!responses_deferred_tools.empty()) {
             chatcmpl_body["__llamacpp_responses_deferred_tools"] = responses_deferred_tools;
+        }
+        if (!responses_deferred_tool_blocks.empty()) {
+            chatcmpl_body["__llamacpp_responses_deferred_tool_blocks"] = std::move(responses_deferred_tool_blocks);
         }
         if (!responses_custom_tools.empty()) {
             chatcmpl_body["__llamacpp_responses_custom_tools"] = json::array();

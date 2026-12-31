@@ -37,6 +37,28 @@
     {%- endif -%}
 {%- endmacro -%}
 
+{%- macro available_tools(available) -%}
+    {%- if available -%}
+        {{- '[AVAILABLE_TOOLS][' -}}
+        {%- for tool in available -%}
+            {%- set fn = tool.function -%}
+            {%- set spec = {'name': fn.name, 'description': fn.description or '', 'parameters': fn.parameters or {}} -%}
+            {{- {'type': 'function', 'function': spec} | tojson -}}
+            {%- if not loop.last %}{{ ', ' }}{% endif %}
+        {%- endfor -%}
+        {{- '][/AVAILABLE_TOOLS]' -}}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- macro tool_result(result) -%}
+    {%- if nemochonk_native_deferred_tools | default(true) and nemochonk_deferred_tool_blocks is defined and result.tool_call_id and result.tool_call_id in nemochonk_deferred_tool_blocks -%}
+        {{- '[TOOL_RESULTS]Tool search completed. The following functions are now available in addition to the earlier tools. Call a returned function directly using its exact name and argument schema.[/TOOL_RESULTS]' -}}
+        {{- available_tools(nemochonk_deferred_tool_blocks[result.tool_call_id]) -}}
+    {%- else -%}
+        {{- '[TOOL_RESULTS]' + content(result, namespace(text=false)) + '[/TOOL_RESULTS]' -}}
+    {%- endif -%}
+{%- endmacro -%}
+
 {{- bos_token -}}
 {%- set ns = namespace(first_user=true, calls=[], results=[], text=false) -%}
 {%- for message in messages -%}
@@ -50,16 +72,7 @@
     {%- elif message.role == 'user' -%}
         {%- if ns.first_user -%}
             {%- set ns.first_user = false -%}
-            {%- if tools -%}
-                {{- '[AVAILABLE_TOOLS][' -}}
-                {%- for tool in tools -%}
-                    {%- set fn = tool.function -%}
-                    {%- set spec = {'name': fn.name, 'description': fn.description or '', 'parameters': fn.parameters or {}} -%}
-                    {{- {'type': 'function', 'function': spec} | tojson -}}
-                    {%- if not loop.last %}{{ ', ' }}{% endif -%}
-                {%- endfor -%}
-                {{- '][/AVAILABLE_TOOLS]' -}}
-            {%- endif -%}
+            {{- available_tools(tools) -}}
             {%- set effort = reasoning_effort | default('high', true) -%}
             {%- if effort in ['none', 'off', 'minimal', 'low'] -%}
                 {%- set effort = 'low' -%}
@@ -101,11 +114,11 @@
             {%- set ids = ns.calls | map(attribute='id') | list -%}
             {%- for id in ids if id -%}
                 {%- for result in ns.results if result.tool_call_id == id -%}
-                    {{- '[TOOL_RESULTS]' + content(result, namespace(text=false)) + '[/TOOL_RESULTS]' -}}
+                    {{- tool_result(result) -}}
                 {%- endfor -%}
             {%- endfor -%}
             {%- for result in ns.results if not result.tool_call_id or result.tool_call_id not in ids -%}
-                {{- '[TOOL_RESULTS]' + content(result, namespace(text=false)) + '[/TOOL_RESULTS]' -}}
+                {{- tool_result(result) -}}
             {%- endfor -%}
             {%- set ns.results = [] -%}
             {%- set ns.calls = [] -%}

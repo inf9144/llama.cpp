@@ -1,6 +1,7 @@
 #include "chat.h"
 #include "server-chat.h"
 #include "server-common.h"
+#include "server-task.h"
 #include "../src/llama-grammar.h"
 
 #include <fstream>
@@ -125,6 +126,61 @@ int main() try {
     const auto parsed = deferred.finish();
     check(parsed.tool_calls.size() == 1 && parsed.tool_calls[0].name == "calendar_event", "deferred streaming tool parse");
     check(json::parse(parsed.tool_calls[0].arguments).at("title") == "Lunch", "argument roundtrip");
+
+    // Reproduce Codex's namespaced MCP tool_search_output, not just flat functions.
+    auto mcp = body;
+    mcp["input"].push_back(json::parse(R"({"type":"tool_search_call","call_id":"web1","execution":"client","arguments":{"query":"web search"}})"));
+    mcp["input"].push_back(json::parse(R"({"type":"tool_search_output","call_id":"web1","execution":"client","tools":[{"type":"namespace","name":"mcp__websearch","tools":[{"type":"function","name":"search","description":"Search the web","defer_loading":true,"parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}]}]})"));
+    const auto converted = server_chat_convert_responses_to_chatcmpl(mcp);
+    const auto & blocks = converted.at("__llamacpp_responses_deferred_tool_blocks");
+    check(blocks.at("web1").at(0).at("function").at("name") == "mcp__websearch.search", "namespace not flattened");
+    auto mcp_session = request(opt, mcp);
+    const auto mcp_prompt = mcp_session.prompt().str();
+    check(mcp_prompt.compare(0, normal.size(), normal) == 0, "discovery invalidated the historical prefix");
+    const auto mcp_block = mcp_prompt.find("[AVAILABLE_TOOLS]", normal.size());
+    const auto mcp_block_end = mcp_prompt.find("[/AVAILABLE_TOOLS]", mcp_block);
+    check(mcp_block != std::string::npos && mcp_block_end != std::string::npos, "missing native discovery block");
+    check(mcp_prompt.substr(mcp_block, mcp_block_end - mcp_block).find("mcp__websearch.search") != std::string::npos,
+          "namespaced tool absent from native discovery block");
+    check(mcp_prompt.substr(0, mcp_block).find("mcp__websearch.search") == std::string::npos, "tool injected before discovery");
+    const std::string mcp_call = R"([TOOL_CALLS]mcp__websearch.search[ARGS]{"query":"test"})";
+    check(accepts(mcp_session.grammar(), mcp_call), "lazy grammar rejects valid namespaced tool");
+    check(!accepts(mcp_session.grammar(), R"([TOOL_CALLS]functions.mcp__websearch.search[ARGS]{"query":"test"})"),
+          "lazy grammar accepts undeclared tool alias");
+    const std::string mcp_wire = "[THINK]Search.[/THINK]" + mcp_call;
+    for (size_t i = 0; i < mcp_wire.size(); i += 3) {
+        mcp_session.feed(common_chat_input(mcp_wire.substr(i, 3)));
+    }
+    const auto mcp_parsed = mcp_session.finish();
+    check(mcp_parsed.tool_calls.size() == 1, "namespaced MCP streaming tool parse");
+    const auto mcp_item = server_task_build_response_function_call(mcp_parsed.tool_calls[0], "completed");
+    check(mcp_item.at("namespace") == "mcp__websearch" && mcp_item.at("name") == "search", "Responses namespace roundtrip");
+    check(json::parse(mcp_item.at("arguments").get<std::string>()).at("query") == "test", "MCP argument roundtrip");
+
+    auto legacy_mcp = mcp;
+    legacy_mcp["chat_template_kwargs"]["nemochonk_native_deferred_tools"] = false;
+    const auto legacy_mcp_session = request(opt, legacy_mcp);
+    check(legacy_mcp_session.prompt().str().find("[AVAILABLE_TOOLS]", normal.size()) == std::string::npos, "legacy A/B mode renders a native discovery block");
+    check(legacy_mcp_session.grammar() == mcp_session.grammar(), "native discovery changed the allowed tool grammar");
+
+    // A later search must not alter an earlier discovery or inject a future tool.
+    auto second_mcp = mcp;
+    second_mcp["input"].push_back(json::parse(R"({"type":"tool_search_call","call_id":"web2","execution":"client","arguments":{"query":"fetch"}})"));
+    second_mcp["input"].push_back(json::parse(R"({"type":"tool_search_output","call_id":"web2","execution":"client","tools":[{"type":"namespace","name":"mcp__fetch","tools":[{"type":"function","name":"fetch","defer_loading":true,"parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}]}]})"));
+    const auto second_mcp_session = request(opt, second_mcp);
+    const auto second_mcp_prompt = second_mcp_session.prompt().str();
+    check(second_mcp_prompt.compare(0, mcp_prompt.size(), mcp_prompt) == 0, "second discovery invalidated prefix");
+    check(second_mcp_prompt.find("mcp__fetch.fetch", mcp_prompt.size()) != std::string::npos, "second native discovery missing");
+    check(accepts(second_mcp_session.grammar(), mcp_call), "earlier tool no longer callable");
+    check(accepts(second_mcp_session.grammar(), R"([TOOL_CALLS]mcp__fetch.fetch[ARGS]{"url":"https://example.com"})"), "later tool not callable");
+
+    auto compact_mcp = second_mcp;
+    compact_mcp["input"].push_back(json{{"type", "compaction_trigger"}});
+    compact_mcp["tool_choice"] = "none";
+    const auto compact_mcp_session = request(opt, compact_mcp);
+    check(compact_mcp_session.prompt().str().compare(0, second_mcp_prompt.size(), second_mcp_prompt) == 0,
+          "compaction invalidated native discovery prefix");
+    check(compact_mcp_session.grammar().empty(), "compaction enabled deferred tool grammar");
 
     auto patch_session = request(opt, body);
     const std::string patch_wire = R"([TOOL_CALLS]apply_patch[ARGS]{"input":"*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch"})";

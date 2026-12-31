@@ -1556,6 +1556,8 @@ json oaicompat_chat_params_parse(
     auto tools = json_value(body, "tools", json());
     auto deferred_tools = json_value(body, "__llamacpp_responses_deferred_tools", json());
     body.erase("__llamacpp_responses_deferred_tools");
+    const auto deferred_tool_blocks = json_value(body, "__llamacpp_responses_deferred_tool_blocks", json::object());
+    body.erase("__llamacpp_responses_deferred_tool_blocks");
     auto has_tools = (tools.is_array() && !tools.empty()) ||
         (deferred_tools.is_array() && !deferred_tools.empty());
     auto stream = json_value(body, "stream", false);
@@ -1705,6 +1707,13 @@ json oaicompat_chat_params_parse(
     inputs.chat_template_kwargs = opt.chat_template_kwargs;
     for (const auto & item : chat_template_kwargs_object.items()) {
         inputs.chat_template_kwargs[item.key()] = item.value().dump();
+    }
+
+    // Keep tool discovery metadata separate from ordinary tool output. Only the
+    // NemoChonk Codex template renders it as a native tool declaration.
+    if (!deferred_tool_blocks.empty() &&
+            common_chat_templates_source(opt.tmpls.get()).find(COMMON_CHAT_NEMOCHONK_CODEX) != std::string::npos) {
+        inputs.chat_template_kwargs["nemochonk_deferred_tool_blocks"] = deferred_tool_blocks.dump();
     }
 
     // parse the "enable_thinking" kwarg to override the default value
