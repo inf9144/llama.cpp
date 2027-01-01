@@ -1,8 +1,10 @@
 #pragma once
 
-#include "gated_delta_net.cuh"
-
 #ifdef GGML_USE_HIP
+struct ggml_tensor;
+struct ggml_backend_cuda_context;
+struct ggml_cuda_gated_delta_net_fused_cache;
+
 // Experimental internal op, not used by the production model builder yet.
 // Cache-fusion plumbing is shared with the padded GDN path.
 bool ggml_cuda_is_native_gdp(const ggml_tensor * op);

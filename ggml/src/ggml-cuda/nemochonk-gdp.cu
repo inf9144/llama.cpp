@@ -1,6 +1,7 @@
 #include "nemochonk-gdp.cuh"
 
 #ifdef GGML_USE_HIP
+#include "gated_delta_net.cuh"
 #include "common-launch.cuh"
 #include "gdn-reduce.cuh"
 
