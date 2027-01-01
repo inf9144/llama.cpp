@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <memory>
 #include <vector>
 
 // The real target-model layout: 24 heads, 128 query/key rows, 64 live value
@@ -16,7 +17,46 @@
 static constexpr int64_t S = 128;
 static constexpr int64_t H = 24;
 static constexpr int64_t P = 12;
+static constexpr int64_t V = 64;
 static constexpr int64_t D = S*S*H;
+static constexpr int64_t DN = S*V*H;
+
+// Pack precisely the live data of the reference path, not an independently
+// generated random workload. All transforms happen outside timed calls.
+enum class layout { query, value, gate, state, gate_beta, attention };
+static std::vector<float> pack(const ggml_tensor * src, layout kind, int64_t T = 0) {
+    const size_t n = kind == layout::attention ? S*H*T : ggml_nelements(src);
+    std::vector<float> x(n), y;
+    ggml_backend_tensor_get(src, x.data(), 0, n*sizeof(float));
+    const auto row = [&](size_t i, size_t count) {
+        y.insert(y.end(), x.begin()+i, x.begin()+i+count);
+    };
+    switch (kind) {
+        case layout::query:
+            for (size_t i = 2*S*H; i < n; i += 3*S*H) row(i, S*H);
+            break;
+        case layout::gate:
+            for (size_t i = 0; i < n; i += 3*H) row(i, H);
+            break;
+        case layout::value:
+            for (size_t i = 0; i < n; i += S) row(i, V);
+            break;
+        case layout::state:
+            for (size_t i = 0; i < n; i += S*S) row(i, S*V);
+            break;
+        case layout::gate_beta:
+            GGML_ASSERT(n == 2*P*H);
+            for (size_t i = 0; i < P*H; i += 3*H) row(i, H);
+            row(P*H, P*H);
+            break;
+        case layout::attention:
+            for (size_t i = 2*S*H; i < n; i += 3*S*H) {
+                for (int64_t h = 0; h < H; ++h) row(i+h*S, V);
+            }
+            break;
+    }
+    return y;
+}
 
 struct inputs {
     ggml_tensor * q;
@@ -86,6 +126,31 @@ struct inputs {
     }
 };
 
+static inputs make_compact_inputs(ggml_context * ctx, const inputs & in, int64_t tokens) {
+    inputs compact = in;
+    compact.q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, S, H, tokens);
+    compact.v = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, V, H, 3*tokens);
+    compact.g = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, H, tokens);
+    compact.state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, S, V, H);
+    compact.pv = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, V, H, P);
+    compact.pgb = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, H, P+P/3);
+    return compact;
+}
+
+static void init_compact(const inputs & in, const inputs & compact) {
+    const auto convert = [](const ggml_tensor * src, ggml_tensor * dst, layout kind) {
+        const auto data = pack(src, kind);
+        GGML_ASSERT(data.size()*sizeof(float) == ggml_nbytes(dst));
+        ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
+    };
+    convert(in.q, compact.q, layout::query);
+    convert(in.v, compact.v, layout::value);
+    convert(in.g, compact.g, layout::gate);
+    convert(in.state, compact.state, layout::state);
+    convert(in.pv, compact.pv, layout::value);
+    convert(in.pgb, compact.pgb, layout::gate_beta);
+}
+
 struct branch {
     ggml_cgraph * graph;
     ggml_tensor * gdn;
@@ -94,40 +159,55 @@ struct branch {
     ggml_tensor * pv;
     ggml_tensor * pgb;
 
-    branch(ggml_context * ctx, const inputs & in, int64_t T, bool keep, bool gdp) {
+    branch(ggml_context * ctx, const inputs & in, int64_t T, bool keep, bool gdp,
+           bool native = false, bool no_fusion = false) {
         graph = ggml_new_graph_custom(ctx, 128, false);
-        gdn = ggml_gated_delta_net_ext(ctx, in.q, in.k, in.v, in.g, in.b, in.state,
-                                      in.pk, in.pv, in.pgb, in.nr, keep);
-        if (gdp) {
-            ggml_gated_delta_net_set_gdp_layout(gdn, 64, 3);
+        const int64_t C = native ? V : S;
+        const int64_t Q = native ? T/3 : T;
+        const int64_t G = native ? P/3 : P;
+        const int64_t state_size = S*C*H;
+        if (native) {
+            ggml_tensor * args[] = {in.q, in.k, in.v, in.g, in.b, in.state, in.pk, in.pv, in.pgb};
+            gdn = ggml_custom_4d(ctx, GGML_TYPE_F32, C*H, Q+S, 1, 1, args, 9,
+                                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_nemo_gdp_native"));
+            static_assert(GGML_MAX_SRC == 10);
+            gdn->src[9] = in.nr;
+            gdn->op_params[GGML_INTERNAL_OP_PARAMS] = keep;
+        } else {
+            gdn = ggml_gated_delta_net_ext(ctx, in.q, in.k, in.v, in.g, in.b, in.state,
+                                          in.pk, in.pv, in.pgb, in.nr, keep);
+            if (gdp) {
+                ggml_gated_delta_net_set_gdp_layout(gdn, V, 3);
+            }
+        }
+        if (no_fusion) {
+            ggml_set_output(gdn);
         }
 
         // Match build_recurrent_attn_replay: CPY into distinct recurrent
         // cache buffers, followed by pending stores. The full pending
         // store fuses for T<=P; prefill only fuses the state store.
-        state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, 1);
+        state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state_size, 1);
         pk = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, S, H, P);
-        pv = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, S, H, P);
-        pgb = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, H, 2*P);
+        pv = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, H, P);
+        pgb = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, H, G+P);
         const auto store = [&](ggml_tensor * src, ggml_tensor * dst) {
             ggml_build_forward_expand(graph, ggml_cpy(ctx, src, dst));
         };
-        store(ggml_view_2d(ctx, gdn, D, 1, D*sizeof(float), S*H*T*sizeof(float)),
-              ggml_view_2d(ctx, state, D, 1, D*sizeof(float), 0));
+        store(ggml_view_2d(ctx, gdn, state_size, 1, state_size*sizeof(float), C*H*Q*sizeof(float)),
+              ggml_view_2d(ctx, state, state_size, 1, state_size*sizeof(float), 0));
 
-        const int64_t n = std::min(T, P);
-        const auto pending = [&](ggml_tensor * x, ggml_tensor * dst, int64_t off) {
+        const auto pending = [&](ggml_tensor * x, ggml_tensor * dst, int64_t off, int64_t capacity) {
+            const int64_t n = std::min(x->ne[2], capacity);
             store(ggml_view_4d(ctx, x, x->ne[0], H, n, 1, x->nb[1], x->nb[2], x->nb[3], 0),
                   ggml_view_4d(ctx, dst, x->ne[0], H, n, 1, dst->nb[1], dst->nb[2], dst->nb[3], off*dst->nb[2]));
         };
-        pending(in.k, pk, 0);
-        pending(in.v, pv, 0);
-        pending(in.g, pgb, 0);
-        pending(in.b, pgb, P);
+        pending(in.k, pk, 0, P);
+        pending(in.v, pv, 0, P);
+        pending(in.g, pgb, 0, G);
+        pending(in.b, pgb, G, P);
 
-        // Keep the attention result live as in the actual graph. No extra
-        // DUP or SUM kernel: attention is the first S*H*T floats of gdn.
-        auto * attn = ggml_view_3d(ctx, gdn, S, H, T, S*sizeof(float), S*H*sizeof(float), 0);
+        auto * attn = ggml_view_3d(ctx, gdn, C, H, Q, C*sizeof(float), C*H*sizeof(float), 0);
         ggml_build_forward_expand(graph, attn);
     }
 
@@ -169,8 +249,23 @@ struct parity {
         std::vector<float> x(n), y(n);
         ggml_backend_tensor_get(a, x.data(), 0, n*sizeof(float));
         ggml_backend_tensor_get(b, y.data(), 0, n*sizeof(float));
+        compare_data(x, y, exact, state_padding, attn_padding);
+    }
+
+    void compare_compact(const ggml_tensor * a, const ggml_tensor * b, layout kind,
+                         bool exact = false, int64_t T = 0) {
+        const auto x = pack(a, kind, T);
+        std::vector<float> y(x.size());
+        GGML_ASSERT(ggml_nbytes(b) >= y.size()*sizeof(float));
+        ggml_backend_tensor_get(b, y.data(), 0, y.size()*sizeof(float));
+        compare_data(x, y, exact);
+    }
+
+    void compare_data(const std::vector<float> & x, const std::vector<float> & y,
+                      bool exact = false, bool state_padding = false, bool attn_padding = false) {
+        GGML_ASSERT(x.size() == y.size());
         double err2 = 0, norm2 = 0;
-        for (size_t i = 0; i < n; ++i) {
+        for (size_t i = 0; i < x.size(); ++i) {
             if (!std::isfinite(x[i]) || !std::isfinite(y[i])) {
                 ok = false;
                 continue;
@@ -192,48 +287,100 @@ struct parity {
     }
 };
 
-static bool bench(ggml_backend_t backend, int64_t tokens) {
+static bool check(parity & p, const branch & a, const branch & b, int64_t T, bool native) {
+    if (native) {
+        p.compare_compact(a.gdn, b.gdn, layout::attention, false, T);
+        p.compare_compact(a.state, b.state, layout::state);
+        p.compare_compact(a.pv, b.pv, layout::value, true);
+        p.compare_compact(a.pgb, b.pgb, layout::gate_beta, true);
+    } else {
+        p.compare(a.gdn, b.gdn, S*H*T, false, false, true);
+        p.compare(a.state, b.state, D, false, true);
+        p.compare(a.pv, b.pv, S*H*P, true);
+        p.compare(a.pgb, b.pgb, 2*H*P, true);
+    }
+    p.compare(a.pk, b.pk, S*H*P, true);
+    return p.ok;
+}
+
+static bool bench(ggml_backend_t backend, int64_t tokens, bool native) {
     const int64_t T = 3*tokens;
     const bool keep = T <= P;
     ggml_context_ptr ctx(ggml_init({2*1024*1024, nullptr, true}));
     GGML_ASSERT(ctx);
     const inputs in(ctx.get(), T);
+    const inputs candidate = native ? make_compact_inputs(ctx.get(), in, tokens) : in;
     const branch a(ctx.get(), in, T, keep, false);
-    const branch b(ctx.get(), in, T, keep, true);
+    const branch b(ctx.get(), candidate, T, keep, !native, native);
+    // Compare against the previous padded optimization in the same process
+    // and launch geometry rather than comparing to yesterday's clock speeds.
+    std::unique_ptr<branch> padded, unfused, committed, ref_commit;
+    if (native) {
+        padded = std::make_unique<branch>(ctx.get(), in, T, keep, true);
+        if (tokens == 4) {
+            unfused = std::make_unique<branch>(ctx.get(), candidate, T, keep, false, true, true);
+            committed = std::make_unique<branch>(ctx.get(), candidate, T, false, false, true);
+            ref_commit = std::make_unique<branch>(ctx.get(), in, T, false, false);
+        }
+    }
+    GGML_ASSERT(ggml_backend_supports_op(backend, b.gdn));
     ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
     GGML_ASSERT(buf);
     in.init(9);
+    if (native) init_compact(in, candidate);
     a.init();
     b.init();
+    if (padded) padded->init();
 
     // Warm up both graph variants, including first capture/compilation.
     for (int i = 0; i < 4; ++i) {
         eval(backend, a);
         eval(backend, b);
+        if (padded) eval(backend, *padded);
     }
     parity p;
-    p.compare(a.gdn, b.gdn, S*H*T, false, false, true);
-    p.compare(a.state, b.state, D, false, true);
-    p.compare(a.pk, b.pk, S*H*P, true);
-    p.compare(a.pv, b.pv, S*H*P, true);
-    p.compare(a.pgb, b.pgb, 2*H*P, true);
+    check(p, a, b, T, native);
+    if (padded) check(p, a, *padded, T, false);
+    // Test both ends of replay capacity and explicit commit, including the
+    // non-fused tail/copy path. This adds no context fill and only tiny tensors.
+    if (unfused) {
+        for (int32_t replay : {0, 3, 12}) {
+            ggml_backend_tensor_set(in.nr, &replay, 0, sizeof(replay));
+            a.init(); b.init(); unfused->init(); committed->init(); ref_commit->init();
+            eval(backend, a); eval(backend, b); eval(backend, *unfused);
+            eval(backend, *committed); eval(backend, *ref_commit);
+            check(p, a, b, T, true);
+            check(p, a, *unfused, T, true);
+            check(p, *ref_commit, *committed, T, true);
+        }
+        const int32_t replay = 9;
+        ggml_backend_tensor_set(in.nr, &replay, 0, sizeof(replay));
+    }
     if (!p.ok) {
         printf("GDP_PARITY_FAIL tokens=%lld nmse=%.9g max_abs=%.9g\n", (long long) tokens, p.nmse, p.max_abs);
         return false;
     }
 
     const int repeats = tokens <= 4 ? 100 : tokens <= 128 ? 20 : 8;
-    std::array<double, 5> base{}, cand{}, speedup{};
+    std::array<double, 5> base{}, cand{}, speedup{}, pad{}, vs_pad{};
+    if (native) {
+        timed(backend, a, repeats);
+        timed(backend, *padded, repeats);
+        timed(backend, b, repeats);
+    }
     for (size_t i = 0; i < base.size(); ++i) {
         // Alternate order to reduce clock/temperature bias.
         if (i%2 == 0) {
             cand[i] = timed(backend, b, repeats);
+            if (padded) pad[i] = timed(backend, *padded, repeats);
             base[i] = timed(backend, a, repeats);
         } else {
             base[i] = timed(backend, a, repeats);
+            if (padded) pad[i] = timed(backend, *padded, repeats);
             cand[i] = timed(backend, b, repeats);
         }
         speedup[i] = base[i]/cand[i];
+        if (padded) vs_pad[i] = pad[i]/cand[i];
     }
     const auto print_samples = [](const std::array<double, 5> & values) {
         printf("[%.6f,%.6f,%.6f,%.6f,%.6f]", values[0], values[1], values[2], values[3], values[4]);
@@ -245,14 +392,19 @@ static bool bench(ggml_backend_t backend, int64_t tokens) {
     print_samples(base);
     printf(",\"candidate_samples_us\":");
     print_samples(cand);
+    if (native) {
+        printf(",\"padded_us\":%.6f,\"speedup_vs_padded\":%.6f,\"padded_samples_us\":", median(pad), median(vs_pad));
+        print_samples(pad);
+    }
     printf("}\n");
     return true;
 }
 
 int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    if (argc != 3 || strcmp(argv[1], "--backend") != 0) {
-        fprintf(stderr, "usage: %s --backend ROCm0|ROCm1\n", argv[0]);
+    const bool native = argc == 4 && strcmp(argv[3], "--native") == 0;
+    if ((argc != 3 && !native) || strcmp(argv[1], "--backend") != 0) {
+        fprintf(stderr, "usage: %s --backend ROCm0|ROCm1 [--native]\n", argv[0]);
         return 1;
     }
     ggml_backend_load_all();
@@ -260,7 +412,7 @@ int main(int argc, char ** argv) {
     GGML_ASSERT(backend);
     printf("backend=%s\n", ggml_backend_name(backend.get()));
     for (const int64_t tokens : {1, 4, 128, 1024}) {
-        if (!bench(backend.get(), tokens)) {
+        if (!bench(backend.get(), tokens, native)) {
             return 1;
         }
     }

@@ -587,3 +587,30 @@ parity evidence go into the handoff. The diagnostic controls
 1/2/4) affect only the opt-in GDP path. The default production dispatch is
 unchanged. A new lane-reduction order may round differently; numerical
 parity here is not a substitute for subsequent real-model greedy parity.
+
+### Native rectangular GDP experiment (model-free)
+
+The next candidate removes the padding from the *representation*, not just
+the work on padding lanes. Its private HIP op consumes the true 128x64
+F32 state, one 128-wide query and one gate per model token, and three
+128-wide keys, 64-wide values and betas. The kernel unrolls the three
+updates per token: decay on the first update, no decay on the latter two,
+one readout on the last. Replay uses compact pending values and gates.
+The existing cache-store fusion also recognizes this private op.
+
+```bash
+python scripts/moe-measure/nemochonk_gdp_ab.py \
+  --native --rocm /opt/rocm --build-dir build-rocm-nemochonk-system --jobs 28
+```
+
+The six geometries per GPU now compare three paths in each process:
+unannotated GDN, the previous padded GDP, and native GDP. All live input
+values are identical, and packing happens outside timing. Besides the
+four timed token widths, the four-token case checks replay at 0, 3 and
+12 steps, keeping and committing state, and explicitly unfused stores.
+The handoff requires both fused and unfused native dispatch evidence.
+This experiment does not change model graphs, real recurrent-cache
+allocation, snapshot serialization or the server default. A GPU win and
+numerical parity must precede production integration; then the true
+state-layout change would require new SSD snapshots and a model-level
+parity and performance test.

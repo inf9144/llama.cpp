@@ -7,6 +7,7 @@
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
+#include "nemochonk-gdp.cuh"
 #include "inkling2.cuh"
 #include "mm.cuh"
 #include "mmb.cuh"
@@ -455,7 +456,11 @@ static int ggml_cuda_try_gdn_cache_fusion(
         const ggml_cgraph * cgraph, int node_idx, ggml_cuda_gated_delta_net_fused_cache & fused_state_cpy) {
     const ggml_tensor * gdn = cgraph->nodes[node_idx];
     // the kernel skips the snapshot tail, so the gdn output must not be a graph output
-    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 ||
+    bool native_gdp = false;
+#ifdef GGML_USE_HIP
+    native_gdp = ggml_cuda_is_native_gdp(gdn) && ggml_cuda_native_gdp_supported(gdn);
+#endif
+    if ((!native_gdp && gdn->op != GGML_OP_GATED_DELTA_NET) || gdn->type != GGML_TYPE_F32 ||
         (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return 0;
     }
@@ -463,10 +468,10 @@ static int ggml_cuda_try_gdn_cache_fusion(
     const ggml_tensor * src_v     = gdn->src[2];
     const int64_t       S_v       = src_v->ne[0];
     const int64_t       H         = src_v->ne[1];
-    const int64_t       n_tokens  = src_v->ne[2];
+    const int64_t       n_tokens  = native_gdp ? gdn->src[0]->ne[2] : src_v->ne[2];
     const int64_t       n_seqs    = src_v->ne[3];
-    const int64_t       D         = S_v * S_v * H;
-    const int64_t       K         = ggml_get_op_params_i32(gdn, 0); // snapshot slot count
+    const int64_t       D         = S_v * (native_gdp ? gdn->src[0]->ne[0] : S_v) * H;
+    const int64_t       K         = native_gdp ? 1 : ggml_get_op_params_i32(gdn, 0); // snapshot slot count
     const int64_t       n_written = std::min<int64_t>(n_tokens, K); // newest n_written slots are written
 
     // snapshot tail starts right after the attention scores
@@ -2515,6 +2520,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // Native GDP has the same cache-store pattern, but a compact state tail
+    // and one readout per model token (rather than per recurrent substep).
+#ifdef GGML_USE_HIP
+    if (ggml_cuda_is_native_gdp(node)) {
+        ggml_cuda_gated_delta_net_fused_cache cache;
+        const int skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, cache);
+        if (skip > 0) {
+            ggml_cuda_op_native_gdp_fused_cache(*cuda_ctx, node, cache);
+            return skip;
+        }
+    }
+#endif
     // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
     if (node->op == GGML_OP_GATED_DELTA_NET) {
         ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;

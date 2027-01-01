@@ -4,6 +4,7 @@
 #include "top-k-mask.cuh"
 #include "lightning-indexer.cuh"
 #include "fattn-qsa.cuh"
+#include "nemochonk-gdp.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -1330,6 +1331,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
 #ifdef GGML_USE_HIP
     { "ggml_internal_nemo_indexer_top_k", ggml_cuda_nemo_indexer_top_k_supported, ggml_cuda_nemo_indexer_top_k },
     { "ggml_internal_nemo_sparse_ids", ggml_cuda_nemo_sparse_ids_supported, ggml_cuda_nemo_sparse_ids },
+    { "ggml_internal_nemo_gdp_native", ggml_cuda_native_gdp_supported, ggml_cuda_op_native_gdp },
 #endif
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
