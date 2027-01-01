@@ -1017,7 +1017,7 @@ struct server_slot {
     }
 };
 
-// Returns 0 on GPU success, 1 for CPU fallback, -1 if the LLM reserve could not be restored.
+// Returns 0 on GPU success, 1 for CPU fallback.
 static int encode_mtmd_dynamic(const server_slot & slot, mtmd_batch * batch) {
     if (!slot.mmproj_dynamic || slot.mmproj_dynamic->candidates.empty()) {
         return 1;
@@ -1036,7 +1036,7 @@ static int encode_mtmd_dynamic(const server_slot & slot, mtmd_batch * batch) {
         ggml_backend_dev_t dev;
         size_t bytes;
         bool streamed;
-        bool needs_loan;
+        bool borrow;
         size_t slack;
     };
     std::vector<attempt> attempts;
@@ -1048,15 +1048,15 @@ static int encode_mtmd_dynamic(const server_slot & slot, mtmd_batch * batch) {
         mtmd_dynamic_device_memory(dev, &free, &total);
         const size_t need = bytes + plan.reserve;
         const size_t lend = llama_get_compute_buffer_size(slot.ctx_tgt, dev);
-        const bool needs_loan = free < need;
+        const bool borrow = free < need;
         SLT_INF(slot, "mtmd dynamic: %s %s estimate=%.2f MiB need=%.2f MiB free=%.2f MiB lendable=%.2f MiB\n",
             ggml_backend_dev_name(dev), streamed ? "streamed" : "resident",
             bytes/1048576.0, need/1048576.0, free/1048576.0, lend/1048576.0);
-        if (!total || (needs_loan && need - free > lend)) {
+        if (!total || (borrow && (!streamed || bytes > lend || free < plan.reserve))) {
             return;
         }
-        const size_t slack = needs_loan ? lend - (need - free) : free - need;
-        attempts.push_back({dev, bytes, streamed, needs_loan, slack});
+        const size_t slack = borrow ? free - plan.reserve : free - need;
+        attempts.push_back({dev, bytes, streamed, borrow, slack});
     };
 
     for (const auto & candidate : plan.candidates) {
@@ -1076,8 +1076,8 @@ static int encode_mtmd_dynamic(const server_slot & slot, mtmd_batch * batch) {
         if (a.streamed != b.streamed) {
             return a.streamed;
         }
-        if (a.needs_loan != b.needs_loan) {
-            return !a.needs_loan;
+        if (a.borrow != b.borrow) {
+            return !a.borrow;
         }
         return a.slack > b.slack;
     });
@@ -1087,50 +1087,33 @@ static int encode_mtmd_dynamic(const server_slot & slot, mtmd_batch * batch) {
         mtmd_dynamic_device_memory(a.dev, &free, &total);
         const size_t need = a.bytes + plan.reserve;
         const size_t lend = llama_get_compute_buffer_size(slot.ctx_tgt, a.dev);
-        if (!total || (free < need && need - free > lend)) {
+        // Only borrow already allocated memory. Never release the LLM reserve:
+        // other driver allocations can take it before it is restored.
+        const bool borrow = free < need;
+        if (!total || (borrow && (!a.streamed || a.bytes > lend || free < plan.reserve))) {
             continue;
-        }
-        size_t loan = 0;
-        if (free < need) {
-            loan = llama_suspend_compute_buffer(slot.ctx_tgt, a.dev);
-            if (!loan) {
-                SLT_WRN(slot, "%s", "mtmd dynamic: unable to lend compute buffer, trying next plan\n");
-                continue;
-            }
         }
 
         int ret = 1;
         const auto encode_start_us = ggml_time_us();
         try {
-            // Always recheck after releasing the reserve: advertised lendable
-            // bytes are not guaranteed to translate into the same free VRAM.
-            mtmd_dynamic_device_memory(a.dev, &free, &total);
-            if (total && free >= need) {
-                SLT_INF(slot, "mtmd dynamic: %s %s encode free=%.2f MiB loan=%.2f MiB\n",
-                    ggml_backend_dev_name(a.dev), a.streamed ? "streamed" : "resident",
-                    free/1048576.0, loan/1048576.0);
-                ret = a.streamed
-                    ? mtmd_batch_encode_streamed_vision(batch, a.dev, plan.params.flash_attn_type, plan.reserve)
-                    : mtmd_batch_encode_on_device(batch, plan.path.c_str(), plan.params, a.dev);
-            } else {
-                SLT_INF(slot, "mtmd dynamic: %s insufficient free memory after loan (%.2f MiB), trying next plan\n",
-                    ggml_backend_dev_name(a.dev), free/1048576.0);
-            }
+            SLT_INF(slot, "mtmd dynamic: %s %s encode free=%.2f MiB reuse=%.2f MiB\n",
+                ggml_backend_dev_name(a.dev), a.streamed ? "streamed" : "resident",
+                free/1048576.0, (borrow ? lend : 0)/1048576.0);
+            ret = a.streamed
+                ? mtmd_batch_encode_streamed_vision(batch, a.dev, plan.params.flash_attn_type, plan.reserve,
+                    borrow ? slot.ctx_tgt : nullptr)
+                : mtmd_batch_encode_on_device(batch, plan.path.c_str(), plan.params, a.dev);
         } catch (const std::exception & e) {
             SLT_WRN(slot, "mtmd dynamic: %s\n", e.what());
         } catch (...) {
             SLT_WRN(slot, "%s", "mtmd dynamic: unexpected GPU error\n");
         }
         const auto encode_end_us = ggml_time_us();
-        if (loan && !llama_resume_compute_buffer(slot.ctx_tgt)) {
-            SLT_ERR(slot, "%s", "mtmd dynamic: unable to restore LLM compute reserve; rejecting request\n");
-            return -1;
-        }
-        SLT_INF(slot, "mtmd dynamic: %s %s %s, encode+load=%.2f ms restore=%.2f ms total=%.2f ms\n",
+        SLT_INF(slot, "mtmd dynamic: %s %s %s, encode+load=%.2f ms total=%.2f ms\n",
                 ggml_backend_dev_name(a.dev), a.streamed ? "streamed" : "resident",
                 ret == 0 ? "GPU success" : "GPU attempt failed",
-                (encode_end_us - encode_start_us)/1000.0, (ggml_time_us() - encode_end_us)/1000.0,
-                (ggml_time_us() - start_us)/1000.0);
+                (encode_end_us - encode_start_us)/1000.0, (encode_end_us - start_us)/1000.0);
         if (ret == 0) {
             return 0;
         }

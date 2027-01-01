@@ -13,6 +13,7 @@ import struct
 import tarfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import zlib
 
@@ -145,6 +146,9 @@ def main():
             try:
                 result, wall = request(args, payload)
                 write_json(folder / f"{label}-response.json", result)
+            except urllib.error.HTTPError as exc:
+                (folder / f"{label}-http-error.txt").write_bytes(exc.read())
+                raise
             finally:
                 stop.set()
                 thread.join()
@@ -162,10 +166,11 @@ def main():
                               "usage": result.get("usage", {}), "encode": encoded,
                               "replans_lifetime": replans,
                               "gpu_success": sum("GPU success" in line for line in lines),
+                              "gpu_reuse": sum("completed streamed vision" in line and "borrowed=1" in line for line in lines),
                               "memory": sample_summary(samples)}
             write_json(folder / "summary.json", summary)
             say(f"{label}: wall={wall:.2f}s encoder={sum(row['ms'] for row in encoded)/1000:.2f}s "
-                f"GPU successes={summary[label]['gpu_success']}, replans={replans}")
+                f"GPU successes={summary[label]['gpu_success']}, reused={summary[label]['gpu_reuse']}, replans={replans}")
             if image and args.require_gpu and not summary[label]["gpu_success"]:
                 raise RuntimeError(f"{label}: no GPU success; skipping remaining tests")
     except (Exception, KeyboardInterrupt) as exc:

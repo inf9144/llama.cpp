@@ -239,8 +239,7 @@ struct llama_context {
     size_t moe_cache_borrow_size(ggml_backend_dev_t dev) const;
 
     size_t compute_buffer_size(ggml_backend_dev_t dev) const;
-    size_t suspend_compute_buffer(ggml_backend_dev_t dev);
-    bool resume_compute_buffer();
+    bool borrow_compute_buffer(ggml_backend_sched_t borrower, ggml_backend_dev_t dev);
 
 
     // whether this context allows sched_shared_parent, as the parent or as the child

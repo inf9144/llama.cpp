@@ -1561,48 +1561,65 @@ static void test_sched_share_buffers_grow_fail() {
     test_alloc_limit = SIZE_MAX;
 }
 
-// A transient device loan invalidates every shared graph. Failure to restore
-// must leave the loan suspended, not silently permit use of stale addresses.
-static void test_sched_share_buffers_suspend() {
-    dummy_backend backend = dummy_backend_init(128);
+// A separate scheduler can use an existing compute buffer with no free/alloc,
+// even when the device refuses all additional allocations.
+static void test_sched_borrow_buffer() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
     backend.buffer_type.iface.alloc_buffer = dummy_backend_buffer_type_alloc_buffer_limited;
     ggml_backend_t backend_ptr = &backend.context->backend;
     ggml_backend_buffer_type_t buft = &backend.buffer_type;
-    auto a = make_sched(backend_ptr, buft);
-    auto b = make_child_sched(a.get(), backend_ptr, buft);
+    auto owner = make_sched(backend_ptr, buft);
+    auto child = make_child_sched(owner.get(), backend_ptr, buft);
     auto [ctx_a, graph_a, ptr_a] = make_context();
-    make_scale_graph(ctx_a, graph_a, 96);
-    GGML_ASSERT(ggml_backend_sched_alloc_graph(a.get(), graph_a));
+    auto * out_a = make_scale_graph(ctx_a, graph_a, 256);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(owner.get(), graph_a));
+    auto * original = out_a->buffer;
     auto [ctx_b, graph_b, ptr_b] = make_context();
     make_scale_graph(ctx_b, graph_b, 32);
-    GGML_ASSERT(ggml_backend_sched_alloc_graph(b.get(), graph_b));
-    const size_t size = backend.context->allocated_total();
-    GGML_ASSERT(size > 0);
-
-    ggml_backend_sched_reset(a.get());
-    ggml_backend_sched_reset(b.get());
-    GGML_ASSERT(ggml_backend_sched_suspend_buffer(a.get(), backend_ptr) == size);
-    GGML_ASSERT(backend.context->allocated_total() == 0);
-    GGML_ASSERT(!ggml_backend_sched_can_reuse(a.get()));
-    GGML_ASSERT(!ggml_backend_sched_can_reuse(b.get()));
-    GGML_ASSERT(ggml_backend_sched_suspend_buffer(b.get(), backend_ptr) == 0);
-
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(child.get(), graph_b));
+    const auto size = backend.context->allocated_total();
+    const auto calls = backend.context->alloc_calls;
+    auto borrower = make_sched(backend_ptr, buft);
+    ggml_backend_sched_reset(owner.get());
+    ggml_backend_sched_reset(child.get());
     test_alloc_limit = 0;
-    GGML_ASSERT(!ggml_backend_sched_resume_buffer(b.get()));
-    GGML_ASSERT(backend.context->allocated_total() == 0);
-    GGML_ASSERT(!ggml_backend_sched_can_reuse(a.get()));
-    test_alloc_limit = SIZE_MAX;
-    GGML_ASSERT(ggml_backend_sched_resume_buffer(a.get()));
-    GGML_ASSERT(ggml_backend_sched_resume_buffer(b.get()));
+    GGML_ASSERT(ggml_backend_sched_borrow_buffer(borrower.get(), owner.get(), ggml_backend_get_device(backend_ptr)));
+    GGML_ASSERT(!ggml_backend_sched_can_reuse(owner.get()));
+    GGML_ASSERT(!ggml_backend_sched_can_reuse(child.get()));
+    auto competing = make_sched(backend_ptr, buft);
+    GGML_ASSERT(!ggml_backend_sched_borrow_buffer(competing.get(), child.get(), ggml_backend_get_device(backend_ptr)));
+    auto [ctx_blocked, graph_blocked, ptr_blocked] = make_context();
+    make_scale_graph(ctx_blocked, graph_blocked, 32);
+    GGML_ASSERT(!ggml_backend_sched_alloc_graph(child.get(), graph_blocked));
+
+    auto [ctx_c, graph_c, ptr_c] = make_context();
+    auto * out_c = make_scale_graph(ctx_c, graph_c, 64);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(borrower.get(), graph_c));
+    GGML_ASSERT(out_c->buffer == original);
     GGML_ASSERT(backend.context->allocated_total() == size);
-    GGML_ASSERT(!ggml_backend_sched_can_reuse(a.get()));
-    GGML_ASSERT(!ggml_backend_sched_can_reuse(b.get()));
+    GGML_ASSERT(backend.context->alloc_calls == calls);
+
+    // Reject a graph that would grow the borrowed buffer, keeping it intact.
+    auto [ctx_big, graph_big, ptr_big] = make_context();
+    make_scale_graph(ctx_big, graph_big, 4096);
+    ggml_backend_sched_reset(borrower.get());
+    GGML_ASSERT(!ggml_backend_sched_alloc_graph(borrower.get(), graph_big));
+    GGML_ASSERT(backend.context->allocated_total() == size);
+    GGML_ASSERT(backend.context->alloc_calls == calls);
+    borrower.reset();
+    GGML_ASSERT(backend.context->allocated_total() == size);
 
     auto [ctx_next, graph_next, ptr_next] = make_context();
-    make_scale_graph(ctx_next, graph_next, 96);
-    GGML_ASSERT(ggml_backend_sched_alloc_graph(a.get(), graph_next));
+    auto * out_next = make_scale_graph(ctx_next, graph_next, 256);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(owner.get(), graph_next));
+    GGML_ASSERT(out_next->buffer == original);
+    ggml_backend_sched_reset(child.get());
+    auto [ctx_child, graph_child, ptr_child] = make_context();
+    make_scale_graph(ctx_child, graph_child, 32);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(child.get(), graph_child));
     GGML_ASSERT(backend.context->allocated_total() == size);
-    GGML_ASSERT(ggml_backend_sched_can_reuse(a.get()));
+    GGML_ASSERT(backend.context->alloc_calls == calls);
+    test_alloc_limit = SIZE_MAX;
 }
 
 int main() {
@@ -1629,7 +1646,7 @@ int main() {
     run("test_sched_share_buffers", test_sched_share_buffers);
     run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
     run("test_sched_share_buffers_grow_fail", test_sched_share_buffers_grow_fail);
-    run("test_sched_share_buffers_suspend", test_sched_share_buffers_suspend);
+    run("test_sched_borrow_buffer", test_sched_borrow_buffer);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);

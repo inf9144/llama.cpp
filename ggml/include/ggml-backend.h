@@ -397,9 +397,9 @@ extern "C" {
     // The correct way to use this API is to discard the deallocated tensors and create new ones.
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
 
-    // The caller must synchronize and reset every scheduler sharing this compute pool first.
-    GGML_API size_t ggml_backend_sched_suspend_buffer(ggml_backend_sched_t sched, ggml_backend_t backend);
-    GGML_API bool   ggml_backend_sched_resume_buffer(ggml_backend_sched_t sched);
+    // Borrow one device's existing compute reserve until dst is freed.
+    // Caller must synchronize and reset every scheduler sharing src first.
+    GGML_API bool ggml_backend_sched_borrow_buffer(ggml_backend_sched_t dst, ggml_backend_sched_t src, ggml_backend_dev_t dev);
 
     struct ggml_backend_sched_replan_stats {
         uint64_t count;

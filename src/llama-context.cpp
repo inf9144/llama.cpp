@@ -1536,10 +1536,10 @@ size_t llama_context::compute_buffer_size(ggml_backend_dev_t dev) const {
     return 0;
 }
 
-size_t llama_context::suspend_compute_buffer(ggml_backend_dev_t dev) {
+bool llama_context::borrow_compute_buffer(ggml_backend_sched_t borrower, ggml_backend_dev_t dev) {
     auto * root = sched_child ? ctx_parent : this;
-    if (!compute_buffer_size(dev) || root->cparams.training || root->opt_ctx || root->cparams.pipeline_parallel) {
-        return 0;
+    if (!borrower || !compute_buffer_size(dev) || root->cparams.training || root->opt_ctx || root->cparams.pipeline_parallel) {
+        return false;
     }
     auto invalidate = [](llama_context * ctx) {
         ctx->synchronize();
@@ -1553,17 +1553,7 @@ size_t llama_context::suspend_compute_buffer(ggml_backend_dev_t dev) {
     for (auto * child : root->ctx_children) {
         invalidate(child);
     }
-    for (auto * backend : root->backend_ptrs) {
-        if (ggml_backend_get_device(backend) == dev) {
-            return ggml_backend_sched_suspend_buffer(root->sched.get(), backend);
-        }
-    }
-    return 0;
-}
-
-bool llama_context::resume_compute_buffer() {
-    auto * root = sched_child ? ctx_parent : this;
-    return !root->sched || ggml_backend_sched_resume_buffer(root->sched.get());
+    return ggml_backend_sched_borrow_buffer(borrower, root->sched.get(), dev);
 }
 
 void llama_context::sched_reserve() {
@@ -2909,10 +2899,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
-    if (!resume_compute_buffer()) {
-        LLAMA_LOG_ERROR("%s: failed to restore the compute buffer loan\n", __func__);
-        return -2;
-    }
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -3181,10 +3167,6 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
-    if (!resume_compute_buffer()) {
-        LLAMA_LOG_ERROR("%s: failed to restore the compute buffer loan\n", __func__);
-        return -2;
-    }
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -6598,12 +6580,8 @@ size_t llama_get_compute_buffer_size(const struct llama_context * ctx, ggml_back
     return ctx ? ctx->compute_buffer_size(dev) : 0;
 }
 
-size_t llama_suspend_compute_buffer(struct llama_context * ctx, ggml_backend_dev_t dev) {
-    return ctx ? ctx->suspend_compute_buffer(dev) : 0;
-}
-
-bool llama_resume_compute_buffer(struct llama_context * ctx) {
-    return !ctx || ctx->resume_compute_buffer();
+bool llama_borrow_compute_buffer(struct llama_context * ctx, ggml_backend_sched_t borrower, ggml_backend_dev_t dev) {
+    return ctx && ctx->borrow_compute_buffer(borrower, dev);
 }
 
 struct ggml_backend_sched_replan_stats llama_get_sched_replan_stats(const struct llama_context * ctx) {

@@ -5227,7 +5227,7 @@ mtmd_streamed_vision_info mtmd_batch_streamed_vision_estimate(
 
 int32_t mtmd_batch_encode_streamed_vision(
         mtmd_batch * batch, ggml_backend_dev_t dev, llama_flash_attn_type flash_attn,
-        size_t reserve_bytes) {
+        size_t reserve_bytes, llama_context * donor) {
     if (!batch) {
         return 1;
     }
@@ -5242,10 +5242,26 @@ int32_t mtmd_batch_encode_streamed_vision(
         const auto bytes = plan.info.compute_bytes;
         size_t free = 0, total = 0;
         mtmd_dynamic_device_memory(dev, &free, &total);
-        if (!bytes || !total || free < reserve_bytes || bytes > free - reserve_bytes) {
+        const size_t lend = donor ? llama_get_compute_buffer_size(donor, dev) : 0;
+        if (!bytes || !total || free < reserve_bytes || (donor ? bytes > lend : bytes > free - reserve_bytes)) {
             LOG_WRN("%s: %s no longer fits (compute=%.2f MiB, free=%.2f MiB, reserve=%.2f MiB)\n",
                 __func__, ggml_backend_dev_name(dev), bytes/1048576.0, free/1048576.0, reserve_bytes/1048576.0);
             return 1;
+        }
+        if (donor && !llama_borrow_compute_buffer(donor, plan.backends->sched.get(), dev)) {
+            LOG_WRN("%s: %s could not borrow the compute buffer\n", __func__, ggml_backend_dev_name(dev));
+            return 1;
+        }
+        if (donor) {
+            // Synchronizing the LLM can change the physical VRAM availability.
+            mtmd_dynamic_device_memory(dev, &free, &total);
+            if (!total || free < reserve_bytes) {
+                LOG_WRN("%s: %s insufficient runtime headroom after borrowing (%.2f MiB)\n",
+                    __func__, ggml_backend_dev_name(dev), free/1048576.0);
+                return 1;
+            }
+            LOG_INF("%s: %s reusing %.2f MiB LLM compute reserve in-place, planned=%.2f MiB\n",
+                __func__, ggml_backend_dev_name(dev), lend/1048576.0, bytes/1048576.0);
         }
         // Already planned the actual graph and resolved FA. Reserve/allocate the
         // real buffers in mtmd_backends::alloc_graph(), without the extra warmup
@@ -5262,9 +5278,9 @@ int32_t mtmd_batch_encode_streamed_vision(
         batch->output.n_elements = output.n_elements;
         batch->encoded = true;
         const size_t actual = ggml_backend_sched_get_buffer_size(plan.backends->sched.get(), plan.backends->backend);
-        LOG_INF("%s: %s completed streamed vision, planned=%.2f MiB actual=%.2f MiB, GPU matmuls=%d/%d\n",
+        LOG_INF("%s: %s completed streamed vision, planned=%.2f MiB capacity=%.2f MiB borrowed=%d, GPU matmuls=%d/%d\n",
             __func__, ggml_backend_dev_name(dev), bytes/1048576.0, actual/1048576.0,
-            plan.info.gpu_matmuls, plan.info.total_matmuls);
+            int(donor != nullptr), plan.info.gpu_matmuls, plan.info.total_matmuls);
         return 0;
     } catch (const std::exception & e) {
         LOG_WRN("%s: streamed vision failed: %s\n", __func__, e.what());

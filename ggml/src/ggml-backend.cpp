@@ -1216,6 +1216,7 @@ struct ggml_backend_sched_split {
 struct ggml_backend_sched {
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
+    bool borrowed_buffer;
 
     int n_backends;
 
@@ -2676,6 +2677,9 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
     }
+    if (sched->borrowed_buffer) {
+        ggml_backend_sched_synchronize(sched);
+    }
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
@@ -2716,17 +2720,23 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     sched->is_alloc = false;
 }
 
-size_t ggml_backend_sched_suspend_buffer(ggml_backend_sched_t sched, ggml_backend_t backend) {
-    for (int i = 0; i < sched->n_backends; ++i) {
-        if (sched->backends[i] == backend) {
-            return ggml_gallocr_suspend_buffer(sched->galloc, i);
+bool ggml_backend_sched_borrow_buffer(ggml_backend_sched_t dst, ggml_backend_sched_t src, ggml_backend_dev_t dev) {
+    if (!dst || !src || !dev || dst->is_alloc || src->is_alloc || dst->borrowed_buffer) {
+        return false;
+    }
+    for (int i = 0; i < dst->n_backends; ++i) {
+        if (ggml_backend_get_device(dst->backends[i]) != dev) {
+            continue;
+        }
+        for (int j = 0; j < src->n_backends; ++j) {
+            if (ggml_backend_get_device(src->backends[j]) == dev && dst->bufts[i] == src->bufts[j] &&
+                    ggml_gallocr_borrow_buffer(dst->galloc, i, src->galloc, j)) {
+                dst->borrowed_buffer = true;
+                return true;
+            }
         }
     }
-    return 0;
-}
-
-bool ggml_backend_sched_resume_buffer(ggml_backend_sched_t sched) {
-    return ggml_gallocr_resume_buffer(sched->galloc);
+    return false;
 }
 
 struct ggml_backend_sched_replan_stats ggml_backend_sched_get_replan_stats(ggml_backend_sched_t sched) {
