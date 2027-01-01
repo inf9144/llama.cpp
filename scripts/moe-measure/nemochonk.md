@@ -439,7 +439,9 @@ fixtures remain separate acceptance checks.
 
 ### Vision CPU vs transient GPU + scheduler diagnostics
 
-Build `llama-server` and `test-alloc`, then run `test-alloc`.
+Build `llama-server` and `test-mtmd-model`. With the server stopped,
+run `test-mtmd-model --streamed` for the synthetic Pixtral CPU/GPU parity test
+(including an artificially insufficient memory budget and CPU re-encode).
 Use the usual production context, batch, cache and MTP configuration for both
 runs. No prompt-cache snapshot or 500k-token fill is needed.
 
@@ -449,16 +451,22 @@ runs. No prompt-cache snapshot or 500k-token fill is needed.
 2. Stop the server. Replace `--no-mmproj-offload` by
    `--mmproj-offload-dynamic`, keep other arguments unchanged, and pipe output
    to `tee /tmp/nemochonk-vision-dynamic.log`.
-   Run `python scripts/moe-measure/nemochonk_vision_ab.py --label dynamic --server-log /tmp/nemochonk-vision-dynamic.log`.
+   Run `python scripts/moe-measure/nemochonk_vision_ab.py --label dynamic --server-log /tmp/nemochonk-vision-dynamic.log --require-gpu`. Reuse an existing CPU baseline if the model and settings are unchanged.
 3. Return both handoffs. Optional `--image path` (repeatable) replaces the two
    synthetic test images. The images themselves are not archived.
 
-Dynamic vision is experimental. It measures the projector weights/compute
-before loading the main models, keeps the CPU projector, chooses a GPU with
-enough space, and if needed temporarily releases that device's target-model
-compute reserve. It does not release KV buffers, model weights, or the
-permanent MoE cache. The GPU vision instance is destroyed before returning
-the borrowed reserve. An image which cannot fit falls back to CPU. The
+Dynamic vision is experimental. Pixtral still images (including NemoChonk)
+now prefer streaming the existing CPU-resident projector weights through the
+GPU scheduler. The scheduler reuses the temporary storage for weight copies
+between splits. Each actual image is measured before allocation; the report
+includes the compute estimate and GPU matmul count. On Linux, AMD sysfs
+physical VRAM counters bound the runtime free-memory estimate when available. Full-resident temporary
+GPU encoding is still available for unsupported batches if it fits. The
+server chooses a GPU with enough space, and if needed temporarily releases
+that device's target-model compute reserve. It does not release KV buffers,
+model weights, or the permanent MoE cache. The GPU vision instance is
+destroyed before returning the borrowed reserve. If no GPU plan succeeds,
+encoding falls back to CPU. The
 optional `--mmproj-dynamic-reserve-mib` (256 by default) is a temporary
 vision-only safety margin, not a limit on the production MoE cache.
 `--mmproj-device ROCm1` restricts the dynamic device selection to one GPU.

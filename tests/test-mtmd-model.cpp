@@ -5,6 +5,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "mtmd.h"
+#include "mtmd-streamed.h"
 #include "mtmd-helper.h"
 #include "mtmd-impl.h"
 
@@ -5043,8 +5044,97 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
     return rc.ok;
 }
 
+// Exercise exactly the path used by the server, with an ordinary CPU projector
+// and a tiny synthetic Pixtral model instead of a real 95B GGUF. Use large enough
+// images for the backend's matrix-op offload threshold.
+static bool run_streamed_pixtral(const std::string & fname, llama_model * text_model,
+        const test_model & tm, const std::vector<backend_config> & backends) {
+    auto params = mtmd_context_params_default();
+    params.use_gpu = false;
+    params.n_threads = 4;
+    params.print_timings = false;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    mtmd::context_ptr ctx(mtmd_init_from_file(fname.c_str(), text_model, params));
+    if (!ctx) {
+        return false;
+    }
+    bool tested_gpu = false;
+    for (const auto & shape : {std::pair<int, int>{256, 256}, {256, 192}}) {
+        std::vector<uint8_t> rgb(size_t(shape.first)*shape.second*3);
+        for (size_t i = 0; i < rgb.size(); ++i) {
+            rgb[i] = uint8_t((i*2654435761u) >> 24);
+        }
+        mtmd::bitmap bmp(shape.first, shape.second, rgb.data());
+        const mtmd_bitmap * bitmap = bmp.ptr.get();
+        const std::string marker = mtmd_default_marker();
+        mtmd_input_text txt = {marker.c_str(), marker.size(), false, true};
+        mtmd::input_chunks chunks(mtmd_input_chunks_init());
+        if (mtmd_tokenize(ctx.get(), chunks.ptr.get(), &txt, &bitmap, 1) != 0) {
+            return false;
+        }
+        const mtmd_input_chunk * image = nullptr;
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            if (mtmd_input_chunk_get_type(chunks[i]) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                if (image) { return false; }
+                image = chunks[i];
+            }
+        }
+        if (!image) {
+            return false;
+        }
+        mtmd::batch_ptr batch(mtmd_batch_init(ctx.get()));
+        const size_t n = mtmd_input_chunk_get_n_tokens(image)*size_t(tm.n_embd_out);
+        if (!n || mtmd_batch_add_chunk(batch.get(), image) != 0 || mtmd_batch_encode(batch.get()) != 0) {
+            return false;
+        }
+        const float * rows = mtmd_batch_get_output_embd(batch.get(), image);
+        if (!rows) {
+            return false;
+        }
+        const std::vector<float> ref(rows, rows + n);
+        for (const auto & bc : backends) {
+            if (!bc.dev || ggml_backend_dev_type(bc.dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                continue;
+            }
+            tested_gpu = true;
+            const auto info = mtmd_batch_streamed_vision_estimate(batch.get(), bc.dev, params.flash_attn_type);
+            if (!info.compute_bytes || !info.gpu_matmuls ||
+                    mtmd_batch_encode_streamed_vision(batch.get(), bc.dev, params.flash_attn_type, SIZE_MAX) == 0) {
+                printf("    %s: failed estimate or no-fit guard\n", bc.name.c_str());
+                return false;
+            }
+            if (mtmd_batch_encode_streamed_vision(batch.get(), bc.dev, params.flash_attn_type, 0) != 0) {
+                printf("    %s: streamed encode failed\n", bc.name.c_str());
+                return false;
+            }
+            rows = mtmd_batch_get_output_embd(batch.get(), image);
+            const double err = rows ? nmse(ref, std::vector<float>(rows, rows + n)) : INFINITY;
+            printf("    %s %dx%d: compute=%.2f MiB GPU matmuls=%d/%d NMSE=%.3e\n",
+                bc.name.c_str(), shape.first, shape.second, info.compute_bytes/1048576.0,
+                info.gpu_matmuls, info.total_matmuls, err);
+            if (!(err <= tm.nmse_max)) {
+                return false;
+            }
+            // Original CPU encoder must remain valid, with the same weights and
+            // output, even after the temporary GPU scheduler has been destroyed.
+            if (mtmd_batch_encode(batch.get()) != 0) {
+                return false;
+            }
+            rows = mtmd_batch_get_output_embd(batch.get(), image);
+            if (!rows || !(nmse(ref, std::vector<float>(rows, rows + n)) <= 1e-6)) {
+                return false;
+            }
+        }
+    }
+    if (!tested_gpu) {
+        printf("    No discrete GPU available; streamed GPU parity skipped\n");
+    }
+    return true;
+}
+
 static void usage(char ** argv) {
-    printf("usage: %s [-p <projector regex>] [-v] [-s <seed>] [-t] [-d <dir>] [-c <dir>]\n", argv[0]);
+    printf("usage: %s [-p <projector regex>] [-v] [-s <seed>] [-t] [-d <dir>] [-c <dir>] [--streamed]\n", argv[0]);
+    printf("  --streamed  only run the synthetic Pixtral CPU/streamed GPU parity test\n");
     printf("  -t      also run the cases marked TODO\n");
     printf("  -d DIR  dump the outputs to DIR\n");
     printf("  -c DIR  compare the outputs with the dump in DIR (NMSE <= 1e-6)\n");
@@ -5055,9 +5145,12 @@ int main(int argc, char ** argv) {
     std::string filter;
     size_t seed = 1234;
     bool run_todo = false;
+    bool streamed_only = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
             filter = argv[++i];
+        } else if (strcmp(argv[i], "--streamed") == 0) {
+            streamed_only = true;
         } else if (strcmp(argv[i], "-v") == 0) {
             g_verbosity++;
         } else if (strcmp(argv[i], "-t") == 0) {
@@ -5103,7 +5196,8 @@ int main(int argc, char ** argv) {
     int n_skip = 0;
     int n_todo = 0;
     for (const auto & [proj, name] : PROJECTOR_TYPE_NAMES) {
-        if (!filter.empty() && !std::regex_search(name, std::regex(filter))) {
+        if (streamed_only ? proj != PROJECTOR_TYPE_PIXTRAL :
+                (!filter.empty() && !std::regex_search(name, std::regex(filter)))) {
             continue;
         }
         mmproj_writer w;
@@ -5124,6 +5218,18 @@ int main(int argc, char ** argv) {
         const std::string fname = get_tmp_gguf_path();
         gguf_write_to_file(w.gguf.get(), fname.c_str(), false);
         llama_model_ptr text_model = make_text_model(tm.n_embd_out, tm.text_mrope);
+
+        if (streamed_only) {
+            bool ok = false;
+            try {
+                ok = run_streamed_pixtral(fname, text_model.get(), tm, backends);
+            } catch (const std::exception & e) {
+                printf("    streamed exception: %s\n", e.what());
+            }
+            std::filesystem::remove(fname);
+            printf("  %s\n", ok ? "OK" : "FAIL");
+            return ok ? 0 : 1;
+        }
 
         bool ok = true;
         std::vector<std::vector<float>> out_ref;

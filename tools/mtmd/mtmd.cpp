@@ -1,4 +1,5 @@
 #include "mtmd-subcontext.h"
+#include "mtmd-streamed.h"
 #include "models/models.h"
 #include "mtmd-impl.h"
 #include "mtmd.h"
@@ -28,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <type_traits>
@@ -2685,9 +2687,10 @@ int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
     }
 }
 
-static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * image_tokens, mtmd_output & output) {
+static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * image_tokens, mtmd_output & output,
+                                mtmd_subcontext * vision_override = nullptr) {
     auto & out_embd = output.host;
-    mtmd_subcontext * sctx = ctx->ctx_v.get();
+    mtmd_subcontext * sctx = vision_override ? vision_override : ctx->ctx_v.get();
     if (!sctx) {
         LOG_ERR("%s: this API does not support non-vision input, please use mtmd_encode_chunk instead\n", __func__);
         return 1;
@@ -5088,6 +5091,183 @@ int32_t mtmd_batch_encode_on_device(mtmd_batch * batch, const char * mmproj_fnam
         return 0;
     } catch (const std::exception & e) {
         LOG_WRN("%s: temporary GPU encode failed: %s\n", __func__, e.what());
+        return 1;
+    }
+}
+
+
+void mtmd_dynamic_device_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
+    ggml_backend_dev_memory(dev, free, total);
+#if defined(__linux__)
+    // hipMemGetInfo can be more optimistic than the physical AMD VRAM
+    // counters. Avoid forcing graphics/LLM allocations into GTT.
+    ggml_backend_dev_props props = {};
+    ggml_backend_dev_get_props(dev, &props);
+    if (props.device_id && props.device_id[0]) {
+        const std::string id = props.device_id;
+        if (id.find_first_not_of("0123456789abcdefABCDEF:.") == std::string::npos) {
+            const std::string base = "/sys/bus/pci/devices/" + id + "/";
+            uint64_t physical_total = 0, physical_used = 0;
+            std::ifstream total_file(base + "mem_info_vram_total");
+            std::ifstream used_file(base + "mem_info_vram_used");
+            if ((total_file >> physical_total) && (used_file >> physical_used) && physical_total && physical_used <= physical_total) {
+                const auto physical_free = physical_total - physical_used;
+                *free = (size_t) std::min<uint64_t>(*free, physical_free);
+            }
+        }
+    }
+#endif
+}
+
+// For Pixtral (including NemoChonk) the real image graph can directly reference
+// the immutable weights of the CPU projector. The ggml scheduler already splits
+// at offloaded host weights, recycling the copy storage between those splits.
+// A separate device scheduler means no CPU MTMD state/buffer is rebound.
+struct mtmd_streamed_vision {
+    std::unique_ptr<mtmd_backends> backends;
+    std::unique_ptr<mtmd_subcontext> vision;
+    mtmd_streamed_vision_info info;
+};
+
+static const mtmd_image_tokens * mtmd_streamed_image(const mtmd_batch * batch) {
+    if (!batch || !batch->ctx->models.v || !batch->ctx->ctx_v ||
+            batch->ctx->models.a || batch->ctx->models.gen_a ||
+            batch->ctx->models.v->proj_type != PROJECTOR_TYPE_PIXTRAL ||
+            !batch->ctx->models.v->buf ||
+            !ggml_backend_buffer_is_host(batch->ctx->models.v->buf.get()) ||
+            batch->entries.size() != 1) {
+        return nullptr;
+    }
+    const auto * entry = batch->entries.front();
+    const auto * image = entry->tokens_image.get();
+    // Pixtral still images have one preprocessed image, not variable-size canvas
+    // tiles or a multi-image/video batch. Leave those to the existing path.
+    return entry->type == MTMD_INPUT_CHUNK_TYPE_IMAGE && image &&
+            image->pos != MTMD_POS_TYPE_CANVAS &&
+            image->batch_f32.entries.size() == 1 && !image->is_placeholder()
+            ? image : nullptr;
+}
+
+static mtmd_streamed_vision mtmd_prepare_streamed_vision(
+        mtmd_batch * batch, ggml_backend_dev_t dev, llama_flash_attn_type flash_attn,
+        const mtmd_image_tokens & image) {
+    mtmd_streamed_vision result;
+    if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return result;
+    }
+    const auto & model = *batch->ctx->models.v;
+    result.backends = std::make_unique<mtmd_backends>(
+        dev, batch->ctx->n_threads, model.max_nodes, nullptr, nullptr);
+    auto & backends = *result.backends;
+    result.vision = std::make_unique<mtmd_subcontext>(
+        model, backends, mtmd_subctx_params{mtmd_to_flash_attn_type(flash_attn), false});
+    auto & vision = *result.vision;
+
+    // Match the normal warmup's automatic FA selection, but do not physically
+    // reserve any buffers yet, including the usual device output buffer.
+    if (vision.flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO) {
+        vision.flash_attn_type = MTMD_FLASH_ATTN_TYPE_ENABLED;
+        auto graph = mtmd_get_graph_builder(&vision, image.batch_f32);
+        auto * gf = graph->build();
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            auto * node = ggml_graph_node(gf, i);
+            if (node->op == GGML_OP_FLASH_ATTN_EXT &&
+                    !ggml_backend_supports_op(backends.backend, node)) {
+                vision.flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
+                break;
+            }
+        }
+    }
+
+    auto graph = mtmd_get_graph_builder(&vision, image.batch_f32);
+    auto * gf = graph->build();
+    std::vector<size_t> sizes(backends.ptrs.size());
+    // Unlike a normal reserve, this only computes the allocation plan. It also
+    // accounts for the reused staging storage of CPU-to-GPU weight copies.
+    ggml_backend_sched_reserve_size(backends.sched.get(), gf, sizes.data());
+    for (size_t i = 0; i < backends.ptrs.size(); ++i) {
+        if (backends.ptrs[i] == backends.backend) {
+            result.info.compute_bytes += sizes[i];
+        }
+    }
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        auto * node = ggml_graph_node(gf, i);
+        if (node->op == GGML_OP_MUL_MAT) {
+            ++result.info.total_matmuls;
+            result.info.gpu_matmuls += ggml_backend_sched_get_tensor_backend(backends.sched.get(), node) == backends.backend;
+        }
+    }
+    // Never report "GPU success" for an effectively CPU encoder. For Pixtral
+    // most of the work is in the projection/FFN matmuls.
+    if (result.info.gpu_matmuls == 0 || 2*result.info.gpu_matmuls < result.info.total_matmuls) {
+        LOG_WRN("%s: %s supports only %d/%d vision matmuls on GPU, skipping streamed vision\n",
+            __func__, ggml_backend_dev_name(dev), result.info.gpu_matmuls, result.info.total_matmuls);
+        result.info.compute_bytes = 0;
+    }
+    return result;
+}
+
+mtmd_streamed_vision_info mtmd_batch_streamed_vision_estimate(
+        mtmd_batch * batch, ggml_backend_dev_t dev, llama_flash_attn_type flash_attn) {
+    if (!batch) {
+        return {};
+    }
+    std::lock_guard<std::mutex> lock(batch->ctx->compute_mutex);
+    const auto * image = mtmd_streamed_image(batch);
+    if (!image) {
+        return {};
+    }
+    try {
+        return mtmd_prepare_streamed_vision(batch, dev, flash_attn, *image).info;
+    } catch (const std::exception & e) {
+        LOG_WRN("%s: %s: %s\n", __func__, ggml_backend_dev_name(dev), e.what());
+        return {};
+    }
+}
+
+int32_t mtmd_batch_encode_streamed_vision(
+        mtmd_batch * batch, ggml_backend_dev_t dev, llama_flash_attn_type flash_attn,
+        size_t reserve_bytes) {
+    if (!batch) {
+        return 1;
+    }
+    std::lock_guard<std::mutex> lock(batch->ctx->compute_mutex);
+    batch->encoded = false;
+    const auto * image = mtmd_streamed_image(batch);
+    if (!image) {
+        return 1;
+    }
+    try {
+        auto plan = mtmd_prepare_streamed_vision(batch, dev, flash_attn, *image);
+        const auto bytes = plan.info.compute_bytes;
+        size_t free = 0, total = 0;
+        mtmd_dynamic_device_memory(dev, &free, &total);
+        if (!bytes || !total || free < reserve_bytes || bytes > free - reserve_bytes) {
+            LOG_WRN("%s: %s no longer fits (compute=%.2f MiB, free=%.2f MiB, reserve=%.2f MiB)\n",
+                __func__, ggml_backend_dev_name(dev), bytes/1048576.0, free/1048576.0, reserve_bytes/1048576.0);
+            return 1;
+        }
+        // Already planned the actual graph and resolved FA. Reserve/allocate the
+        // real buffers in mtmd_backends::alloc_graph(), without the extra warmup
+        // reservation or a device output buffer: encode reads embeddings to host.
+        plan.vision->is_allocated = true;
+        mtmd_output output;
+        const int ret = mtmd_encode_impl(batch->ctx, image, output, plan.vision.get());
+        if (ret || output.host.size() != (size_t) batch->n_tokens() * batch->ctx->n_embd_out()) {
+            return 1;
+        }
+        ggml_backend_sched_synchronize(plan.backends->sched.get());
+        batch->output.release_buffer();
+        batch->output.host = std::move(output.host);
+        batch->output.n_elements = output.n_elements;
+        batch->encoded = true;
+        const size_t actual = ggml_backend_sched_get_buffer_size(plan.backends->sched.get(), plan.backends->backend);
+        LOG_INF("%s: %s completed streamed vision, planned=%.2f MiB actual=%.2f MiB, GPU matmuls=%d/%d\n",
+            __func__, ggml_backend_dev_name(dev), bytes/1048576.0, actual/1048576.0,
+            plan.info.gpu_matmuls, plan.info.total_matmuls);
+        return 0;
+    } catch (const std::exception & e) {
+        LOG_WRN("%s: streamed vision failed: %s\n", __func__, e.what());
         return 1;
     }
 }

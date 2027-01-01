@@ -20,7 +20,7 @@ from nemochonk_ab import ROOT, git, memory_sample, say, write_json
 
 MIB = 1024**2
 LOG_PATTERN = re.compile(
-    r"mtmd dynamic:|mtmd batch encode ended:|encoding mtmd batch|"
+    r"mtmd dynamic:|mtmd_batch_encode_streamed_vision:|mtmd_prepare_streamed_vision:|mtmd_batch_streamed_vision_estimate:|mtmd batch encode ended:|encoding mtmd batch|"
     r"decoding image batch|image decoded|graph replans \(|graph reallocs =|"
     r"graph reallocation:|prompt eval time|eval time =|"
     r"compute buffer size|output buffer size|failed to (?:allocate|reserve|restore|encode)|"
@@ -87,6 +87,8 @@ def main():
                         help="tee output of the running server (essential for allocator and encoder timing)")
     parser.add_argument("--image", type=Path, action="append",
                         help="optional image(s); otherwise two synthetic images at 1024x768 and 1920x1080")
+    parser.add_argument("--require-gpu", action="store_true",
+                        help="stop with a handoff after the first image which falls back to CPU")
     parser.add_argument("--timeout", type=float, default=300)
     parser.add_argument("--output", type=Path, default=ROOT / "bench-results")
     args = parser.parse_args()
@@ -164,6 +166,8 @@ def main():
             write_json(folder / "summary.json", summary)
             say(f"{label}: wall={wall:.2f}s encoder={sum(row['ms'] for row in encoded)/1000:.2f}s "
                 f"GPU successes={summary[label]['gpu_success']}, replans={replans}")
+            if image and args.require_gpu and not summary[label]["gpu_success"]:
+                raise RuntimeError(f"{label}: no GPU success; skipping remaining tests")
     except (Exception, KeyboardInterrupt) as exc:
         failure = f"{type(exc).__name__}: {exc}"
         (folder / "error.txt").write_text(failure + "\n")

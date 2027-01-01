@@ -23,6 +23,7 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "mtmd.h"
+#include "mtmd-streamed.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
 
@@ -1023,73 +1024,120 @@ static int encode_mtmd_dynamic(const server_slot & slot, mtmd_batch * batch) {
     }
     const auto & plan = *slot.mmproj_dynamic;
     const auto start_us = ggml_time_us();
-    const server_mmproj_dynamic_plan::candidate * best = nullptr;
-    size_t best_slack = 0;
-    bool best_needs_loan = true;
-    for (const auto & candidate : plan.candidates) {
-        size_t free = 0, total = 0;
-        ggml_backend_dev_memory(candidate.dev, &free, &total);
-        const size_t need = candidate.bytes + plan.reserve;
-        const size_t lend = llama_get_compute_buffer_size(slot.ctx_tgt, candidate.dev);
-        const bool needs_loan = free < need;
-        if (!total || (needs_loan && need - free > lend)) {
-            SLT_INF(slot, "mtmd dynamic: %s cannot fit (need=%.2f MiB free=%.2f MiB lendable=%.2f MiB)\n",
-                ggml_backend_dev_name(candidate.dev), need / 1048576.0, free / 1048576.0, lend / 1048576.0);
-            continue;
-        }
-        const size_t slack = needs_loan ? lend - (need - free) : free - need;
-        if (!best || (best_needs_loan && !needs_loan) || (best_needs_loan == needs_loan && slack > best_slack)) {
-            best = &candidate;
-            best_slack = slack;
-            best_needs_loan = needs_loan;
-        }
-    }
-    if (!best) {
-        SLT_INF(slot, "%s", "mtmd dynamic: no GPU fits the estimated vision batch, using CPU\n");
-        return 1;
-    }
 
-    // No target/draft graph can be in flight while an accelerator reserve is lent.
+    // Drain both schedulers before measuring free VRAM (lazy GPU allocations may
+    // become resident on synchronization) or lending the target compute reserve.
     llama_synchronize(slot.ctx_tgt);
     if (slot.ctx_dft) {
         llama_synchronize(slot.ctx_dft);
     }
-    size_t loan = 0;
-    if (best_needs_loan) {
-        loan = llama_suspend_compute_buffer(slot.ctx_tgt, best->dev);
-        if (!loan) {
-            SLT_WRN(slot, "%s", "mtmd dynamic: unable to lend compute buffer, using CPU\n");
-            return 1;
+
+    struct attempt {
+        ggml_backend_dev_t dev;
+        size_t bytes;
+        bool streamed;
+        bool needs_loan;
+        size_t slack;
+    };
+    std::vector<attempt> attempts;
+    auto consider = [&](ggml_backend_dev_t dev, size_t bytes, bool streamed) {
+        if (!bytes) {
+            return;
+        }
+        size_t free = 0, total = 0;
+        mtmd_dynamic_device_memory(dev, &free, &total);
+        const size_t need = bytes + plan.reserve;
+        const size_t lend = llama_get_compute_buffer_size(slot.ctx_tgt, dev);
+        const bool needs_loan = free < need;
+        SLT_INF(slot, "mtmd dynamic: %s %s estimate=%.2f MiB need=%.2f MiB free=%.2f MiB lendable=%.2f MiB\n",
+            ggml_backend_dev_name(dev), streamed ? "streamed" : "resident",
+            bytes/1048576.0, need/1048576.0, free/1048576.0, lend/1048576.0);
+        if (!total || (needs_loan && need - free > lend)) {
+            return;
+        }
+        const size_t slack = needs_loan ? lend - (need - free) : free - need;
+        attempts.push_back({dev, bytes, streamed, needs_loan, slack});
+    };
+
+    for (const auto & candidate : plan.candidates) {
+        // With CPU-resident projector weights, estimate the actual image's
+        // compute + recycled weight copy buffers, not a fully resident model.
+        const auto info = mtmd_batch_streamed_vision_estimate(batch, candidate.dev, plan.params.flash_attn_type);
+        if (info.compute_bytes) {
+            SLT_INF(slot, "mtmd dynamic: %s streamed graph GPU matmuls=%d/%d\n",
+                ggml_backend_dev_name(candidate.dev), info.gpu_matmuls, info.total_matmuls);
+            consider(candidate.dev, info.compute_bytes, true);
+        }
+        // Retain full-resident offload as a fallback for other vision towers or
+        // unsupported image batches. Prefer the already cached CPU weights.
+        consider(candidate.dev, candidate.bytes, false);
+    }
+    std::stable_sort(attempts.begin(), attempts.end(), [](const attempt & a, const attempt & b) {
+        if (a.streamed != b.streamed) {
+            return a.streamed;
+        }
+        if (a.needs_loan != b.needs_loan) {
+            return !a.needs_loan;
+        }
+        return a.slack > b.slack;
+    });
+
+    for (const auto & a : attempts) {
+        size_t free = 0, total = 0;
+        mtmd_dynamic_device_memory(a.dev, &free, &total);
+        const size_t need = a.bytes + plan.reserve;
+        const size_t lend = llama_get_compute_buffer_size(slot.ctx_tgt, a.dev);
+        if (!total || (free < need && need - free > lend)) {
+            continue;
+        }
+        size_t loan = 0;
+        if (free < need) {
+            loan = llama_suspend_compute_buffer(slot.ctx_tgt, a.dev);
+            if (!loan) {
+                SLT_WRN(slot, "%s", "mtmd dynamic: unable to lend compute buffer, trying next plan\n");
+                continue;
+            }
+        }
+
+        int ret = 1;
+        const auto encode_start_us = ggml_time_us();
+        try {
+            // Always recheck after releasing the reserve: advertised lendable
+            // bytes are not guaranteed to translate into the same free VRAM.
+            mtmd_dynamic_device_memory(a.dev, &free, &total);
+            if (total && free >= need) {
+                SLT_INF(slot, "mtmd dynamic: %s %s encode free=%.2f MiB loan=%.2f MiB\n",
+                    ggml_backend_dev_name(a.dev), a.streamed ? "streamed" : "resident",
+                    free/1048576.0, loan/1048576.0);
+                ret = a.streamed
+                    ? mtmd_batch_encode_streamed_vision(batch, a.dev, plan.params.flash_attn_type, plan.reserve)
+                    : mtmd_batch_encode_on_device(batch, plan.path.c_str(), plan.params, a.dev);
+            } else {
+                SLT_INF(slot, "mtmd dynamic: %s insufficient free memory after loan (%.2f MiB), trying next plan\n",
+                    ggml_backend_dev_name(a.dev), free/1048576.0);
+            }
+        } catch (const std::exception & e) {
+            SLT_WRN(slot, "mtmd dynamic: %s\n", e.what());
+        } catch (...) {
+            SLT_WRN(slot, "%s", "mtmd dynamic: unexpected GPU error\n");
+        }
+        const auto encode_end_us = ggml_time_us();
+        if (loan && !llama_resume_compute_buffer(slot.ctx_tgt)) {
+            SLT_ERR(slot, "%s", "mtmd dynamic: unable to restore LLM compute reserve; rejecting request\n");
+            return -1;
+        }
+        SLT_INF(slot, "mtmd dynamic: %s %s %s, encode+load=%.2f ms restore=%.2f ms total=%.2f ms\n",
+                ggml_backend_dev_name(a.dev), a.streamed ? "streamed" : "resident",
+                ret == 0 ? "GPU success" : "GPU attempt failed",
+                (encode_end_us - encode_start_us)/1000.0, (ggml_time_us() - encode_end_us)/1000.0,
+                (ggml_time_us() - start_us)/1000.0);
+        if (ret == 0) {
+            return 0;
         }
     }
-    size_t free = 0, total = 0;
-    ggml_backend_dev_memory(best->dev, &free, &total);
-    int ret = 1;
-    const auto encode_start_us = ggml_time_us();
-    try {
-        if (free >= best->bytes + plan.reserve) {
-            SLT_INF(slot, "mtmd dynamic: %s estimated=%.2f MiB free=%.2f MiB loan=%.2f MiB\n",
-                ggml_backend_dev_name(best->dev), best->bytes / 1048576.0, free / 1048576.0, loan / 1048576.0);
-            ret = mtmd_batch_encode_on_device(batch, plan.path.c_str(), plan.params, best->dev);
-        } else {
-            SLT_INF(slot, "mtmd dynamic: %s insufficient free memory after loan (%.2f MiB), using CPU\n",
-                ggml_backend_dev_name(best->dev), free / 1048576.0);
-        }
-    } catch (const std::exception & e) {
-        SLT_WRN(slot, "mtmd dynamic: %s\n", e.what());
-    } catch (...) {
-        SLT_WRN(slot, "%s", "mtmd dynamic: unexpected GPU error\n");
-    }
-    const auto encode_end_us = ggml_time_us();
-    if (loan && !llama_resume_compute_buffer(slot.ctx_tgt)) {
-        SLT_ERR(slot, "%s", "mtmd dynamic: unable to restore LLM compute reserve; rejecting request\n");
-        return -1;
-    }
-    SLT_INF(slot, "mtmd dynamic: %s %s, encode+load=%.2f ms restore=%.2f ms total=%.2f ms\n",
-            ggml_backend_dev_name(best->dev), ret == 0 ? "GPU success" : "CPU fallback",
-            (encode_end_us - encode_start_us)/1000.0, (ggml_time_us() - encode_end_us)/1000.0,
-            (ggml_time_us() - start_us)/1000.0);
-    return ret == 0 ? 0 : 1;
+
+    SLT_INF(slot, "%s", "mtmd dynamic: no GPU plan completed, using CPU\n");
+    return 1;
 }
 
 // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
@@ -1534,11 +1582,12 @@ private:
                 gpu_params.warmup = true;
                 const auto usage = mtmd_get_memory_usage(mmproj_path.c_str(), gpu_params);
                 const auto it = usage.backend_mem_usage.find(dev);
-                if (it != usage.backend_mem_usage.end() && it->second > 0) {
-                    mmproj_dynamic.candidates.push_back({dev, it->second});
-                    SRV_INF("mtmd dynamic: %s vision estimate %.2f MiB, reserve %.2f MiB\n",
-                        ggml_backend_dev_name(dev), it->second / 1048576.0, mmproj_dynamic.reserve / 1048576.0);
-                }
+                const size_t bytes = it == usage.backend_mem_usage.end() ? 0 : it->second;
+                // A zero full-projector estimate must not exclude this device
+                // from streamed vision, which sizes its graph per actual image.
+                mmproj_dynamic.candidates.push_back({dev, bytes});
+                SRV_INF("mtmd dynamic: %s resident vision estimate %.2f MiB, reserve %.2f MiB\n",
+                    ggml_backend_dev_name(dev), bytes / 1048576.0, mmproj_dynamic.reserve / 1048576.0);
             };
             if (params_base.mmproj_device) {
                 estimate(params_base.mmproj_device);
