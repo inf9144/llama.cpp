@@ -4447,7 +4447,57 @@ struct test_rms_norm_gated : public test_case {
 };
 
 
+// NemoChonk's softcap and squared ReLU, including saturation and an extra consumer.
+struct test_nemo_activation : public test_case {
+    const std::array<int64_t, 4> ne;
+    const bool shared;
+
+    test_nemo_activation(std::array<int64_t, 4> ne, bool shared = false) : ne(ne), shared(shared) {}
+    std::string op_desc(ggml_tensor *) override { return "NEMO_SOFTCAP_RELU_SQR"; }
+    std::string vars() override { return VARS_TO_STR2(ne, shared); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 1e-6; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        auto * scaled = ggml_scale(ctx, a, 1.0f / 0.75f);
+        auto * out = ggml_sqr(ctx, ggml_relu(ctx, ggml_scale(ctx, ggml_tanh(ctx, scaled), 0.75f)));
+        return shared ? ggml_add(ctx, out, scaled) : out;
+    }
+};
+
+// Three residual streams with a 3x3 mix and a rank-one write.
+struct test_nemo_hc_write : public test_case {
+    const int64_t n;
+    const bool reverse, shared;
+    test_nemo_hc_write(int64_t n, bool reverse = false, bool shared = false) : n(n), reverse(reverse), shared(shared) {}
+    std::string op_desc(ggml_tensor *) override { return "NEMO_HC_WRITE"; }
+    std::string vars() override { return VARS_TO_STR3(n, reverse, shared); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 1e-6; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * mix = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 3);
+        auto * streams = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, n);
+        auto * write = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 3);
+        auto * update = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n);
+        auto * mixed = ggml_mul_mat(ctx, mix, streams);
+        auto * injected = ggml_mul_mat(ctx, write, update);
+        auto * out = reverse ? ggml_add(ctx, injected, mixed) : ggml_add(ctx, mixed, injected);
+        return shared ? ggml_add(ctx, out, mixed) : out;
+    }
+};
+
 void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    test_cases.emplace_back(new test_nemo_activation({257, 3, 1, 1}));
+    test_cases.emplace_back(new test_nemo_activation({4096, 10, 4, 1}));
+    test_cases.emplace_back(new test_nemo_activation({4096, 128, 1, 1}));
+    test_cases.emplace_back(new test_nemo_activation({257, 3, 1, 1}, true));
+    test_cases.emplace_back(new test_nemo_hc_write(3072));
+    test_cases.emplace_back(new test_nemo_hc_write(3073, true));
+    test_cases.emplace_back(new test_nemo_hc_write(3072*128));
+    test_cases.emplace_back(new test_nemo_hc_write(3072, false, true));
+
     for (int64_t cols : { 32, 64, 96, 128, 160, 256 }) {
         for (int64_t rows : { 1, 8, 4099 }) {
             test_cases.emplace_back(new test_rms_norm_gated(cols, rows));

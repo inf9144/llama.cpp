@@ -1,3 +1,4 @@
+#include <atomic>
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
@@ -10,6 +11,7 @@
 #include "mm.cuh"
 #include "mmb.cuh"
 #include "mmq-few.cuh"
+#include "mm-small-k.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
@@ -2316,12 +2318,121 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
 }
 
 // try and fuse nodes and return the number of nodes to skip
+
+#if defined(GGML_USE_HIP)
+static bool ggml_cuda_nemo_fusions_enabled(ggml_backend_cuda_context & ctx) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_HIP_NEMO_FUSIONS");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled && GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[ctx.device].cc) &&
+        ctx.stream_context().concurrent_events.empty();
+}
+
+// Only allow exact in-place aliasing for an elementwise or per-column input.
+static bool ggml_cuda_nemo_fusion_ranges(const ggml_cgraph * graph, int i, int n, const ggml_tensor * in_place) {
+    const int output = i + n - 1;
+    const ggml_tensor * dst = graph->nodes[output];
+    const ggml_tensor * alias = in_place && dst->data == in_place->data && ggml_are_same_shape(dst, in_place) ? in_place : nullptr;
+    return ggml_cuda_check_fusion_memory_ranges(graph, i, n, &output, 1, alias, true);
+}
+
+static bool ggml_cuda_match_nemo_activation(const ggml_cgraph * graph, int i) {
+    if (!ggml_can_fuse_subgraph(graph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR }, { i + 4 })) {
+        return false;
+    }
+    const ggml_tensor * first = graph->nodes[i];
+    const ggml_tensor * src = first->src[0];
+    if (!src || src->type != GGML_TYPE_F32 || !ggml_is_contiguous(src) ||
+            ggml_get_unary_op(graph->nodes[i + 1]) != GGML_UNARY_OP_TANH ||
+            ggml_get_unary_op(graph->nodes[i + 3]) != GGML_UNARY_OP_RELU ||
+            ggml_get_op_params_f32(first, 1) != 0.0f ||
+            ggml_get_op_params_f32(graph->nodes[i + 2], 1) != 0.0f) {
+        return false;
+    }
+    for (int j = 0; j < 5; ++j) {
+        const ggml_tensor * node = graph->nodes[i + j];
+        if (node->src[0] != (j == 0 ? src : graph->nodes[i + j - 1]) ||
+                node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) ||
+                !ggml_are_same_shape(node, src)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ggml_cuda_match_nemo_hc_write(const ggml_cgraph * graph, int i, const ggml_tensor *& mixed, const ggml_tensor *& injected) {
+    if (!ggml_can_fuse_subgraph(graph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_ADD }, { i + 2 })) {
+        return false;
+    }
+    mixed = graph->nodes[i];
+    injected = graph->nodes[i + 1];
+    if (mixed->src[0]->ne[0] == 1) {
+        std::swap(mixed, injected);
+    }
+    const ggml_tensor * dst = graph->nodes[i + 2];
+    const ggml_tensor * mix = mixed->src[0], * streams = mixed->src[1];
+    const ggml_tensor * write = injected->src[0], * update = injected->src[1];
+    if (!((dst->src[0] == mixed && dst->src[1] == injected) ||
+          (dst->src[1] == mixed && dst->src[0] == injected)) ||
+            ggml_get_src_scale(mixed, 0) || ggml_get_src_scale(injected, 0) ||
+            ggml_get_op_params_i32(mixed, 0) != GGML_PREC_UNDEFINED ||
+            ggml_get_op_params_i32(injected, 0) != GGML_PREC_UNDEFINED) {
+        return false;
+    }
+    for (const ggml_tensor * t : {mix, streams, write, update, mixed, injected, dst}) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_matrix(t) || !ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+    const int64_t n = dst->ne[1];
+    return n > 0 && n <= INT32_MAX && mix->ne[0] == 3 && mix->ne[1] == 3 &&
+        write->ne[0] == 1 && write->ne[1] == 3 && streams->ne[0] == 3 && streams->ne[1] == n &&
+        update->ne[0] == 1 && update->ne[1] == n && dst->ne[0] == 3 &&
+        ggml_are_same_shape(dst, mixed) && ggml_are_same_shape(dst, injected);
+}
+
+static int ggml_cuda_try_fuse_nemo(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+    const ggml_tensor * node = graph->nodes[i];
+    if ((node->op != GGML_OP_SCALE && node->op != GGML_OP_MUL_MAT) || !ggml_cuda_nemo_fusions_enabled(ctx)) {
+        return 0;
+    }
+    if (node->op == GGML_OP_SCALE && ggml_cuda_match_nemo_activation(graph, i) &&
+            ggml_cuda_nemo_fusion_ranges(graph, i, 5, node->src[0])) {
+        static std::atomic<bool> seen{false};
+        if (!seen.load(std::memory_order_relaxed) && !seen.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_INFO("Nemo HIP fusion: softcap-relu-sqr\n");
+        }
+        ggml_cuda_op_softcap_relu_sqr(ctx, node->src[0], graph->nodes[i + 4],
+            ggml_get_op_params_f32(node, 0), ggml_get_op_params_f32(graph->nodes[i + 2], 0));
+        return 4;
+    }
+    const ggml_tensor * mixed = nullptr, * injected = nullptr;
+    if (node->op == GGML_OP_MUL_MAT && ggml_cuda_match_nemo_hc_write(graph, i, mixed, injected) &&
+            ggml_cuda_nemo_fusion_ranges(graph, i, 3, mixed->src[1])) {
+        static std::atomic<bool> seen{false};
+        if (!seen.load(std::memory_order_relaxed) && !seen.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_INFO("Nemo HIP fusion: hc-write\n");
+        }
+        ggml_cuda_op_nemo_hc_write(ctx, mixed->src[0], mixed->src[1], injected->src[0], injected->src[1], graph->nodes[i + 2]);
+        return 2;
+    }
+    return 0;
+}
+#endif
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+#if defined(GGML_USE_HIP)
+    if (int n = ggml_cuda_try_fuse_nemo(*cuda_ctx, cgraph, i)) {
+        return n;
+    }
+#endif
 
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {

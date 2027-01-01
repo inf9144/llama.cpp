@@ -249,7 +249,12 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
     auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
         auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
-        streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
+        // Keep the two small projections adjacent after their inputs are ready.
+        ggml_build_forward_expand(gf, w);
+        ggml_build_forward_expand(gf, u);
+        auto * mixed = build_lora_mm(mix, streams);
+        auto * injected = build_lora_mm(w, u);
+        streams = ggml_add(ctx0, mixed, injected);
     };
 
     for (int il = 0; il < n_layer; ++il) {

@@ -479,3 +479,40 @@ compute buffer size, separately for target and draft. Reserve time includes
 the synchronization required by the replan. These are lifetime counters, not
 request-local; compare consecutive observations. This change does not yet
 eliminate the allocator work itself.
+
+## RDNA3 fusion and low-bit MMB crossover
+
+`--phase optimize` runs three short real-model cases with the same model,
+cache budget, reserved context, ubatch, token fixture, greedy seed and MTP
+length (3 by default). No long context-fill or profiler.
+
+1. `baseline`: previous kernel dispatch (both new fusion and low-bit MMB
+   disabled). The HC dependency order in the graph is shared by all cases.
+2. `fusion`: default RDNA3 fused softcap+ReLU² and three-stream residual
+   write, with the original low-bit matrix dispatch.
+3. `lowbit`: same fusions plus experimental BF16 WMMA prefill GEMM for
+   IQ3_XXS/IQ2_S, including routed/streamed experts. Quantized weights
+   remain unchanged; BF16 rounding of activations and decoded weights
+   means numerical parity, not necessarily bitwise equality. The candidate
+   is not enabled by default until the hardware results justify it.
+
+The harness first executes targeted CPU-reference parity tests on both
+ROCm devices, then measures one cold and one cached repeat per case.
+The report includes exact greedy token prefixes, dispatch markers,
+prefill/decode timings and per-device VRAM/GTT peaks. A missing marker
+is evidence of a missed dispatch, not evidence of a speedup.
+Stop the live server and use its actual cache budget, for example:
+
+```bash
+python scripts/moe-measure/nemochonk_ab.py \
+  --phase optimize --quant IQ3_XXS --placement cache \
+  --short-context 500000 --prompt-tokens 32768 --completion 96 \
+  --tensor-split 58,42 --cpu-moe-layers 24 --cache-mib 14304,0 \
+  --batch 1024 --ubatch 1024 --draft-ubatch 128 --long-draft 3 \
+  --rocm /opt/rocm --build-dir build-rocm-nemochonk-system --jobs 28 --offline
+```
+
+The two environment variables are diagnostic controls for the crossover;
+there is no new required production setting. Existing MMVQ small-batch
+decode behavior is unchanged by the MMB candidate. Run a real Codex
+tool-calling regression and profile only the selected candidate if needed.

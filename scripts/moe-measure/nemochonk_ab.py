@@ -53,6 +53,7 @@ class Case:
     indexer_backend_tile: int | None = None
     sparse_min_kv: int | None = None
     ubatch: int | None = None
+    opt_variant: str | None = None
 
     @property
     def label(self):
@@ -69,6 +70,8 @@ class Case:
             label += f"-sp{self.sparse_min_kv}"
         if self.ubatch is not None:
             label += f"-ub{self.ubatch}"
+        if self.opt_variant:
+            label += "-" + self.opt_variant
         return label
 
 
@@ -113,6 +116,10 @@ def make_plan(args):
             cases.extend(Case(args.quant[0] if args.quant else "IQ3_XXS", args.short_context,
                               args.long_draft, placement, "tune", ubatch=ub)
                          for ub in sorted(set(args.tune_ubatches)))
+        elif phase == "optimize":
+            cases.extend(Case(args.quant[0] if args.quant else "IQ3_XXS", args.short_context,
+                              args.long_draft, placement, "optimize", opt_variant=variant)
+                         for variant in ("baseline", "fusion", "lowbit"))
         elif phase == "vision":
             cases.append(Case(args.quant[0] if args.quant else "IQ3_XXS", args.short_context,
                               args.long_draft, placement, "vision"))
@@ -138,6 +145,9 @@ def kernel_env(case):
     values = {"LLAMA_NEMO_INDEXER_TILE": case.indexer_tile,
               "LLAMA_NEMO_INDEXER_BACKEND_TILE": case.indexer_backend_tile,
               "LLAMA_NEMO_SPARSE_MIN_KV": case.sparse_min_kv}
+    if case.opt_variant:
+        values.update(GGML_HIP_NEMO_FUSIONS=int(case.opt_variant != "baseline"),
+                      GGML_HIP_MMB_LOWBIT=int(case.opt_variant == "lowbit"))
     return {key: None if value is None else str(value) for key, value in values.items()}
 
 
@@ -237,7 +247,8 @@ def server(command, env, folder, args, suffix=""):
         key: env[key] for key in ("ROCM_PATH", "HIP_VISIBLE_DEVICES", "GGML_ROCM_MALLOC_STAGE_POOL",
                                    "GGML_ROCM_MALLOC_STAGE_POOL_MIB", "LLAMA_MOE_CACHE_TRACE", "LLAMA_NEMO_INDEXER_TILE", "LLAMA_NEMO_INDEXER_BACKEND_TILE", "LLAMA_NEMO_SPARSE_MIN_KV",
                                    "LLAMA_MOE_CACHE_IN_GRAPH", "HSA_ENABLE_SDMA", "HSA_ENABLE_PEER_SDMA",
-                                   "GGML_CUDA_DISABLE_GRAPHS", "GGML_CUDA_DISABLE_FUSION") if key in env}})
+                                   "GGML_CUDA_DISABLE_GRAPHS", "GGML_CUDA_DISABLE_FUSION",
+                                   "GGML_HIP_NEMO_FUSIONS", "GGML_HIP_MMB_LOWBIT") if key in env}})
     stop = threading.Event()
     tune_limits = args.tune_reserve if args.phase == "tune" else {}
     initial = memory_sample()
@@ -701,6 +712,15 @@ def run_case(args, env, binary, case, folder, cache_dir):
                 "direct sparse attention layer" in line for line in result["kernel_graph_markers"]):
             result["kernel_dispatch_warning"] = "Sparse candidate was requested but no sparse graph selection marker was logged"
 
+    if case.workload == "optimize":
+        markers = [line for line in (folder / "server.log").read_text(errors="replace").splitlines()
+                   if "Nemo HIP fusion:" in line or "Nemo HIP lowbit MMB:" in line]
+        result["optimization_markers"] = markers
+        bench = result["bench"]
+        say(f"PP {bench['cold'].get('prompt_per_second', 0):.2f} t/s, "
+            f"TG cold {bench['cold'].get('predicted_per_second', 0):.2f} t/s, "
+            f"warm {bench['warm'].get('predicted_per_second', 0):.2f} t/s, "
+            f"dispatch markers: {len(markers)}")
     if case.workload == "ssd" and restore is None:
         with server(cmd, local_env, folder, args, "-restart") as http:
             restored = http.request("ssd-restore", "/completion", request)
@@ -750,6 +770,31 @@ def run_case(args, env, binary, case, folder, cache_dir):
         say(f"Profiler: {result['profile']['kernel_calls']} kernel dispatches, "
             f"{result['profile']['kernel_groups']} agent/kernel groups")
     return result
+
+
+def compare_optimizations(results):
+    variants = {e["case"]["opt_variant"]: e["result"] for e in results
+                if e["status"] == "ok" and e["case"].get("opt_variant")}
+    pairs = []
+    for a, b in (("baseline", "fusion"), ("fusion", "lowbit"), ("baseline", "lowbit")):
+        if a not in variants or b not in variants:
+            continue
+        x, y = variants[a], variants[b]
+        bx, by = x["bench"], y["bench"]
+        comparison = {"baseline": a, "candidate": b,
+                      "dispatch_markers": y["optimization_markers"]}
+        for run in ("cold", "warm"):
+            comparison[run] = {
+                "token_lcp": lcp(bx[run + "_tokens"], by[run + "_tokens"]),
+                "same_greedy_tokens": bx[run + "_tokens"] == by[run + "_tokens"],
+                "token_counts": [len(bx[run + "_tokens"]), len(by[run + "_tokens"])],
+                "timings": [bx[run], by[run]],
+                "wall_s": [bx[run + "_wall_s"], by[run + "_wall_s"]],
+            }
+        comparison["peak_driver_vram_bytes"] = [x["peak_driver_vram_bytes"], y["peak_driver_vram_bytes"]]
+        comparison["peak_driver_gtt_bytes"] = [x["peak_driver_gtt_bytes"], y["peak_driver_gtt_bytes"]]
+        pairs.append(comparison)
+    return pairs
 
 
 def compare_cases(results):
@@ -818,7 +863,7 @@ def int_list(text):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--phase", choices=("quick","matrix","compat","long","ssd","vision","profile","tune","accept","all"), default="quick")
+    p.add_argument("--phase", choices=("quick","matrix","compat","long","ssd","vision","profile","tune","accept","optimize","all"), default="quick")
     p.add_argument("--quant", action="append", choices=QUANTS)
     p.add_argument("--case", help="Run only labels containing this substring (use --dry-run to list)")
     p.add_argument("--placement", choices=("auto","resident","cache"), default="auto")
@@ -920,6 +965,13 @@ def main():
         except ValueError:
             p.error("tune needs one unique --tune-reserve PCI=MiB per inference GPU (>=128 MiB)")
         args.tune_reserve = reserves
+    if args.phase == "optimize":
+        if args.kernel_ab or args.indexer_tiles is not None or args.indexer_backend_tiles is not None or args.sparse_min_kv is not None:
+            p.error("optimize uses the compiled automatic indexer/sparse policy")
+        if args.placement == "resident" or not args.cache_mib:
+            p.error("optimize requires cache placement and a fixed --cache-mib")
+        if args.trace or args.measure:
+            p.error("optimize measures the normal production path, without routing traces or instrumentation")
     if args.phase == "accept":
         if (not args.accept_depths or args.accept_depths != sorted(set(args.accept_depths)) or
                 min(args.accept_depths) < 4096 or
@@ -975,6 +1027,8 @@ def main():
         env.pop("GGML_ROCM_MALLOC_STAGE_POOL_TENSOR",None)
         if not args.binary:
             targets=("llama-server",)+(() if args.skip_tests else TESTS)
+            if args.phase == "optimize" and not args.skip_tests:
+                targets += ("test-backend-ops",)
             build_targets(ROOT,args.build_dir.resolve(),env,args.jobs,args.measure,targets,
                           extra=("-DLLAMA_BUILD_TOOLS=ON","-DLLAMA_BUILD_SERVER=ON","-DLLAMA_BUILD_TESTS=ON",
                                  "-DLLAMA_BUILD_UI=OFF","-DLLAMA_USE_PREBUILT_UI=OFF"),log=folder/"build.log")
@@ -992,7 +1046,28 @@ def main():
                                    timeout=600,check=True)
                 report["tests"][test]="passed"
                 save()
-            if any(c.indexer_tile or c.indexer_backend_tile != 0 or c.sparse_min_kv != 0 for c in cases):
+            if args.phase == "optimize":
+                ops = "NEMO_SOFTCAP_RELU_SQR,NEMO_HC_WRITE,NEMO_LOWBIT_MMB,NEMO_LOWBIT_MMB_ID"
+                test_env = dict(env, GGML_HIP_NEMO_FUSIONS="1", GGML_HIP_MMB_LOWBIT="1")
+                for device in dict.fromkeys(args.devices.split(",") + [args.draft_device]):
+                    name = f"test-nemochonk-optimizations-{device}"
+                    say(f"GPU regression: {name}")
+                    path = folder / f"{name}.log"
+                    with path.open("wb") as log:
+                        subprocess.run([str(binary.parent/"test-backend-ops"), "test", "-b", device, "-o", ops],
+                                       cwd=ROOT, env=test_env, stdout=log, stderr=subprocess.STDOUT,
+                                       timeout=600, check=True)
+                    log_text = path.read_text(errors="replace")
+                    expected = ("Nemo HIP fusion: softcap-relu-sqr", "Nemo HIP fusion: hc-write",
+                                "Nemo HIP lowbit MMB: iq3_xxs dense", "Nemo HIP lowbit MMB: iq3_xxs routed",
+                                "Nemo HIP lowbit MMB: iq2_s dense", "Nemo HIP lowbit MMB: iq2_s routed")
+                    missing = [marker for marker in expected if marker not in log_text]
+                    report["tests"][name] = {"passed":True, "missing_dispatch_markers":missing}
+                    save()
+                    if missing:
+                        # Keep the real-model benchmark; the handoff will show which matcher/dispatcher did not fire.
+                        say(f"GPU regression: missing dispatch markers: {missing}")
+            elif any(c.indexer_tile or c.indexer_backend_tile != 0 or c.sparse_min_kv != 0 for c in cases):
                 for device in dict.fromkeys(args.devices.split(",") + [args.draft_device]):
                     name = f"test-nemochonk-indexer-{device}"
                     say(f"GPU regression: {name}")
@@ -1019,6 +1094,8 @@ def main():
                 save()
         report["comparisons"]=compare_cases(report["cases"])
         report["indexer_comparisons"]=compare_indexers(report["cases"])
+        if args.phase == "optimize":
+            report["optimization_comparisons"] = compare_optimizations(report["cases"])
         if args.phase == "tune":
             report["tune_ranked"] = sorted([
                 dict(case=e["case"], qualification=e["result"]["tune_qualification"],

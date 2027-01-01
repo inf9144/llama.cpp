@@ -1113,7 +1113,26 @@ static const ggml_type other_types[] = {
 #pragma optimize("", off)
 #endif
 
+struct test_nemo_lowbit_mmb : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+    std::string op_desc(ggml_tensor *) override { return "NEMO_LOWBIT_MMB"; }
+};
+struct test_nemo_lowbit_mmb_id : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    std::string op_desc(ggml_tensor *) override { return "NEMO_LOWBIT_MMB_ID"; }
+};
+
 void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    for (ggml_type type : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S}) {
+        // MMB's 512-row crossover, plus an uneven tail and routed tiles.
+        test_cases.emplace_back(new test_nemo_lowbit_mmb(type, GGML_TYPE_F32, 128, 512, 256,
+            {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_nemo_lowbit_mmb(type, GGML_TYPE_F32, 256, 513, 768,
+            {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_nemo_lowbit_mmb_id(type, GGML_TYPE_F32, 4, 2, true, 128, 512, 768));
+        test_cases.emplace_back(new test_nemo_lowbit_mmb_id(type, GGML_TYPE_F32, 32, 1, false, 128, 512, 256));
+    }
+
     // tiny inner dimension, e.g. NemoChonk hyper-connection read [3,1], mix [3,3], write [1,3]
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
         for (int64_t k : {1, 2, 3, 5, 8}) {

@@ -94,3 +94,41 @@ void ggml_cuda_mul_mat_small_k(ggml_backend_cuda_context & ctx, const ggml_tenso
             GGML_ABORT("fatal error");
     }
 }
+
+#if defined(GGML_USE_HIP)
+// Three static residual streams: mix[3,3] * streams[3,N] + write[1,3] * update[1,N].
+static __global__ void nemo_hc_write_f32(const float * mix, const float * streams, const float * write,
+                                        const float * update, float * dst, int64_t n) {
+    const int64_t col = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    if (col >= n) {
+        return;
+    }
+    const float x[3] = { streams[3*col], streams[3*col + 1], streams[3*col + 2] };
+    const float u = update[col];
+    float result[3];
+#pragma unroll
+    for (int m = 0; m < 3; ++m) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            acc += mix[3*m + k]*x[k];
+        }
+        // Keep the injection and the addition separate, as in the unfused graph.
+        const float injected = __fmul_rn(write[m], u);
+        result[m] = acc + injected;
+    }
+#pragma unroll
+    for (int m = 0; m < 3; ++m) {
+        dst[3*col + m] = result[m];
+    }
+}
+
+void ggml_cuda_op_nemo_hc_write(ggml_backend_cuda_context & ctx, const ggml_tensor * mix, const ggml_tensor * streams,
+                              const ggml_tensor * write, const ggml_tensor * update, ggml_tensor * dst) {
+    constexpr int block = 256;
+    nemo_hc_write_f32<<<(dst->ne[1] + block - 1)/block, block, 0, ctx.stream()>>>(
+        (const float *) mix->data, (const float *) streams->data, (const float *) write->data,
+        (const float *) update->data, (float *) dst->data, dst->ne[1]);
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif

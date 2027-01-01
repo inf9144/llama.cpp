@@ -4,6 +4,8 @@
 #include "moe.cuh"
 #include "mmid.cuh"
 #include "unary.cuh"
+#include "quantize-unpack.cuh"
+#include <atomic>
 
 // BF16 WMMA prefill GEMM adapted from stew675/llama.cpp (0d30433).
 namespace {
@@ -271,6 +273,58 @@ __device__ __forceinline__ void mmb_dq_row_iq3s(const uint8_t * base, const int 
     }
 }
 
+
+// Dequantize one 64-value slice from the original IQ3_XXS or IQ2_S block.
+// Preserve the codebook/sign/scale decoding; the WMMA path rounds to BF16.
+template <int WT>
+__device__ __forceinline__ void mmb_dq_row_lowbit(const uint8_t * base, int q4, uint32_t * out, int g) {
+    static_assert(WT == 10 || WT == 11, "lowbit weight type");
+    const auto * xx = reinterpret_cast<const block_iq3_xxs *>(base);
+    const auto * is = reinterpret_cast<const block_iq2_s *>(base);
+    const float d = mmb_h2f(*(const uint16_t *) base);
+    {
+        const int ib = 2*q4 + g;
+        uint32_t aux = 0;
+        if constexpr (WT == 10) {
+            // The scale/sign word starts at a 2-byte-aligned address, not a 4-byte alignment.
+            aux = uint32_t(get_int_b2(xx->qs + QK_K/4, ib));
+        }
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            uint32_t lo, hi, signs;
+            float scale;
+            if constexpr (WT == 10) {
+                const int idx = 8*ib + 2*l;
+                lo = iq3xxs_grid[xx->qs[idx]];
+                hi = iq3xxs_grid[xx->qs[idx + 1]];
+                signs = unpack_ksigns((aux >> (7*l)) & 127);
+                scale = d * (0.5f + float(aux >> 28)) * 0.5f;
+            } else {
+                const int idx = 4*ib + l;
+                const uint64_t grid = iq2s_grid[is->qs[idx] | ((uint32_t(is->qh[ib]) << (8 - 2*l)) & 0x300u)];
+                lo = uint32_t(grid);
+                hi = uint32_t(grid >> 32);
+                signs = is->qs[QK_K/8 + idx];
+                scale = d * (0.5f + float((is->scales[ib] >> (4*(l/2))) & 15)) * 0.25f;
+            }
+            lo = apply_ksigns(lo, signs, 0);
+            hi = apply_ksigns(hi, signs, 4);
+#pragma unroll
+            for (int pair = 0; pair < 2; ++pair) {
+                const int shift = 16*pair;
+                out[16*g + 4*l + pair]     = mmb_pack2_so(scale*int8_t(lo >> shift), scale*int8_t(lo >> (shift + 8)));
+                out[16*g + 4*l + pair + 2] = mmb_pack2_so(scale*int8_t(hi >> shift), scale*int8_t(hi >> (shift + 8)));
+            }
+        }
+    }
+}
+
+template <int WT>
+static __host__ __device__ constexpr size_t mmb_lowbit_block_bytes() {
+    static_assert(WT == 10 || WT == 11, "lowbit weight type");
+    return WT == 10 ? sizeof(block_iq3_xxs) : sizeof(block_iq2_s);
+}
+
 // PARTS-way split of the above across the threads that share one A row, so that a BM < MMB_NT tile
 // (the GLU's BM=64) does not run the A dequant on only MMB_NT/BM of the warps.  Thread `p` takes the
 // `il` groups {p, p+PARTS, ...} for both g, writing the same LDS dwords as the whole-row form.
@@ -470,7 +524,10 @@ __device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase
     constexpr int A_ITEMS = (BM + MMB_NT - 1) / MMB_NT;
     // WTYPE 5 (IQ3_S): when BM < MMB_NT the row-per-thread A mapping leaves warps idle, so the
     // threads sharing a row split its 8 (g,il) groups instead (see mmb_dq_row_iq3s_p).
-    constexpr bool SPLIT_A = (WTYPE == 5 && MMB_NT > BM && MMB_NT % BM == 0);
+    constexpr bool SPLIT_IQ3_S = (WTYPE == 5 && MMB_NT > BM && MMB_NT % BM == 0);
+    constexpr bool SPLIT_LOWBIT = (WTYPE == 10 || WTYPE == 11);
+    static_assert(!SPLIT_LOWBIT || MMB_NT == 2*BM, "lowbit uses two threads per row");
+    constexpr bool SPLIT_A = SPLIT_IQ3_S || SPLIT_LOWBIT;
     constexpr int PARTS = SPLIT_A ? (MMB_NT / BM) : 1;
     constexpr int B_ITEMS = (BN * 8) / MMB_NT;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
@@ -512,7 +569,7 @@ __device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase
             else if constexpr (WTYPE == 1) mmb_dq_row68(a0[i], a1[i], a3[i], a4[i], a2[i], (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
             else if constexpr (WTYPE == 3) mmb_dq_row_q4k(a0[i], a1[i], a3[i], ksh, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
 
-            else if constexpr (SPLIT_A) {
+            else if constexpr (SPLIT_IQ3_S) {
                 constexpr int PARTS = MMB_NT / BM;
                 mmb_dq_row_iq3s_p<PARTS>(Wbase + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 110, ksh & 3,
                                          (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE), tid / BM);
@@ -522,6 +579,9 @@ __device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase
             else if constexpr (WTYPE == 7) mmb_dq_row_q6k(Wbase + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 210, ksh & 3, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
             else if constexpr (WTYPE == 8) mmb_dq_row_iq4xs(Wbase + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 136, ksh & 3, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
             else if constexpr (WTYPE == 9) mmb_dq_row_q3k(Wbase + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 110, ksh & 3, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+            else if constexpr (WTYPE == 10 || WTYPE == 11) mmb_dq_row_lowbit<WTYPE>(
+                Wbase + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * mmb_lowbit_block_bytes<WTYPE>(), ksh & 3,
+                (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE), tid / BM);
 
             else { uint4 * d = (uint4 *)(As + (abo + row) * MMB_LDS_STRIDE); d[0] = a0[i]; d[1] = a1[i]; d[2] = a3[i]; d[3] = a4[i]; d[4] = a5[i]; d[5] = a6[i]; d[6] = a7[i]; d[7] = a8[i]; } } }
     };
@@ -595,7 +655,9 @@ mmb_dense_kernel(const uint8_t * __restrict__ W, const uint16_t * __restrict__ X
     __shared__ __align__(16) uint16_t As[(DBUF ? 2 : 1) * BM * MMB_LDS_STRIDE];
     __shared__ __align__(16) uint16_t Bs[(DBUF2 ? 2 : 1) * BN * MMB_LDS_STRIDE];
     const int m0 = blockIdx.x * BM, t0 = blockIdx.y * BN;
-    const size_t wrow_bytes = WTYPE == 2 ? (size_t) K * 2 :
+    const size_t wrow_bytes = WTYPE == 10 ? (size_t)(K / 256) * sizeof(block_iq3_xxs) :
+                              WTYPE == 11 ? (size_t)(K / 256) * sizeof(block_iq2_s) :
+                              WTYPE == 2 ? (size_t) K * 2 :
                               WTYPE == 3 ? (size_t)(K / 256) * 144 :
                               WTYPE == 5 ? (size_t)(K / 256) * 110 :
                               WTYPE == 6 ? (size_t)(K / 256) * 176 :
@@ -620,7 +682,7 @@ mmb_routed_kernel(const uint8_t * __restrict__ W, const size_t expert_bytes, con
     const int e = dsc & 0xffff, jt = dsc >> 16;
     const int r0 = bounds[e] + jt * BN, cnt = bounds[e + 1] - r0;
     const int m0 = blockIdx.x * BM;
-    const size_t wrow_bytes = WTYPE == 3 ? (size_t)(K / 256) * 144 : WTYPE == 5 ? (size_t)(K / 256) * 110 : WTYPE == 6 ? (size_t)(K / 256) * 176 : WTYPE == 7 ? (size_t)(K / 256) * 210 : WTYPE == 8 ? (size_t)(K / 256) * 136 : WTYPE == 9 ? (size_t)(K / 256) * 110 : WTYPE == 1 ? (size_t)(K / 32) * 34 : (size_t)(K / 32) * 18;
+    const size_t wrow_bytes = WTYPE == 10 ? (size_t)(K / 256) * sizeof(block_iq3_xxs) : WTYPE == 11 ? (size_t)(K / 256) * sizeof(block_iq2_s) : WTYPE == 3 ? (size_t)(K / 256) * 144 : WTYPE == 5 ? (size_t)(K / 256) * 110 : WTYPE == 6 ? (size_t)(K / 256) * 176 : WTYPE == 7 ? (size_t)(K / 256) * 210 : WTYPE == 8 ? (size_t)(K / 256) * 136 : WTYPE == 9 ? (size_t)(K / 256) * 110 : WTYPE == 1 ? (size_t)(K / 32) * 34 : (size_t)(K / 32) * 18;
     mmb_tile_gemm<BM, BN, WTM, WTN, WTYPE, true, DBUF, DBUF2>((INDIRECT ? (const uint8_t *) (uintptr_t) addresses[e] : W + (size_t)e * expert_bytes) + (size_t)m0 * wrow_bytes, wrow_bytes, M - m0, Xh, K,
         [&](int i) { return (i < cnt) ? ids_src[r0 + i] : -1; }, D, Dh, store_f32, M, [&](int i) { return (i < cnt) ? ids_dst[r0 + i] : -1; }, m0, cnt, As, Bs);
 }
@@ -838,6 +900,14 @@ __global__ void mmb_build_desc2(const int32_t * __restrict__ bounds, uint32_t * 
 
 } // namespace
 
+static bool mmb_lowbit_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_HIP_MMB_LOWBIT");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 static int mmb_weight_type(ggml_type type) {
     switch (type) {
         case GGML_TYPE_IQ4_NL: return 0;
@@ -849,6 +919,8 @@ static int mmb_weight_type(ggml_type type) {
         case GGML_TYPE_Q6_K:   return 7;
         case GGML_TYPE_IQ4_XS: return 8;
         case GGML_TYPE_Q3_K:   return 9;
+        case GGML_TYPE_IQ3_XXS: return mmb_lowbit_enabled() ? 10 : -1;
+        case GGML_TYPE_IQ2_S:   return mmb_lowbit_enabled() ? 11 : -1;
         default: return -1;
     }
 }
@@ -884,6 +956,7 @@ bool ggml_cuda_mmb_supported_mmid(int device, const ggml_tensor * w, const ggml_
 
 bool ggml_cuda_mmb_supported_glu(int device, const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * x, const ggml_tensor * ids, const ggml_tensor * dst) {
     return gate && up && x && ids && dst && gate->type == up->type && ggml_are_same_shape(gate, up) &&
+        gate->type != GGML_TYPE_IQ3_XXS && gate->type != GGML_TYPE_IQ2_S &&
         dst->op == GGML_OP_GLU && ggml_get_glu_op(dst) == GGML_GLU_OP_SWIGLU && ggml_get_op_params_i32(dst, 1) == 0 &&
         dst->src[0] && dst->src[1] && dst->src[0]->op == GGML_OP_MUL_MAT_ID && dst->src[1]->op == GGML_OP_MUL_MAT_ID &&
         dst->src[0]->src[0] == gate && dst->src[1]->src[0] == up &&
@@ -893,6 +966,15 @@ bool ggml_cuda_mmb_supported_glu(int device, const ggml_tensor * gate, const ggm
 
 template<int WT>
 static void mmb_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * ids, ggml_tensor * dst, const ggml_tensor * up, const ggml_moe_stream * streaming) {
+    if constexpr (WT == 10 || WT == 11) {
+        static std::atomic<unsigned> seen{0};
+        const unsigned bit = streaming ? 4u : ids ? 2u : 1u;
+        if (!(seen.load(std::memory_order_relaxed) & bit) &&
+            !(seen.fetch_or(bit, std::memory_order_relaxed) & bit)) {
+            GGML_LOG_INFO("Nemo HIP lowbit MMB: %s %s\n", ggml_type_name(w->type),
+                streaming ? "streamed" : ids ? "routed" : "dense");
+        }
+    }
     const int k = w->ne[0], m = w->ne[1];
     const int tokens = ids ? ids->ne[1] : ggml_nrows(x);
     cudaStream_t stream = ctx.stream();
@@ -932,9 +1014,13 @@ static void mmb_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * w, c
             const int nbig = packet_rows / big_n + active + 1, nsmall = active + 1;
             mmb_build_desc2<<<1, 1024, 0, stream>>>(bounds.get(), big.get(), small.get(), active, nbig, nsmall, big_n, small_n, threshold, streaming ? packet.experts : nullptr);
             if (up) {
-                const uint8_t * up_weights = (const uint8_t *) up->data;
-                mmb_routed_glu_kernel<64, 128, 16, 64, WT><<<dim3(m / 64, nbig), MMB_NT, 0, stream>>>(weights, up_weights, w->nb[2], converted.get(), output, nullptr, true, source.get(), target.get(), bounds.get(), big.get(), m, k);
-                mmb_routed_glu_kernel<64, 32, 16, 16, WT><<<dim3(m / 64, nsmall), MMB_NT, 0, stream>>>(weights, up_weights, w->nb[2], converted.get(), output, nullptr, true, source.get(), target.get(), bounds.get(), small.get(), m, k);
+                if constexpr (WT == 10 || WT == 11) {
+                    GGML_ABORT("unsupported lowbit MMB GLU");
+                } else {
+                    const uint8_t * up_weights = (const uint8_t *) up->data;
+                    mmb_routed_glu_kernel<64, 128, 16, 64, WT><<<dim3(m / 64, nbig), MMB_NT, 0, stream>>>(weights, up_weights, w->nb[2], converted.get(), output, nullptr, true, source.get(), target.get(), bounds.get(), big.get(), m, k);
+                    mmb_routed_glu_kernel<64, 32, 16, 16, WT><<<dim3(m / 64, nsmall), MMB_NT, 0, stream>>>(weights, up_weights, w->nb[2], converted.get(), output, nullptr, true, source.get(), target.get(), bounds.get(), small.get(), m, k);
+                }
             } else if (streaming) {
                 mmb_routed_kernel<128, 128, 32, 64, WT, false, false, true><<<dim3(m / 128, nbig), MMB_NT, 0, stream>>>(weights, w->nb[2], converted.get(), output, nullptr, true, source.get(), target.get(), bounds.get(), big.get(), m, k, packet.addresses);
                 mmb_routed_kernel<128, 32, 32, 16, WT, false, false, true><<<dim3(m / 128, nsmall), MMB_NT, 0, stream>>>(weights, w->nb[2], converted.get(), output, nullptr, true, source.get(), target.get(), bounds.get(), small.get(), m, k, packet.addresses);
@@ -960,6 +1046,8 @@ static void mmb_dispatch(ggml_backend_cuda_context & ctx, const ggml_tensor * w,
         MMB_CASE(GGML_TYPE_Q6_K, 7);
         MMB_CASE(GGML_TYPE_IQ4_XS, 8);
         MMB_CASE(GGML_TYPE_Q3_K, 9);
+        MMB_CASE(GGML_TYPE_IQ3_XXS, 10);
+        MMB_CASE(GGML_TYPE_IQ2_S, 11);
         default: GGML_ABORT("unsupported MMB weight type");
     }
 #undef MMB_CASE
