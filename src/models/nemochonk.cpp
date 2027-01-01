@@ -459,6 +459,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, value, d, h, t*r, s),
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
+    // GDP zero-pads V from 64 to 128, queries are present only at the
+    // last of the three updates, and decay only at the first. The state
+    // starts zero and these padded columns stay zero across replay/rollback.
+    // The GDN result is the backing tensor of the attention output view.
+    if (d == 128 && v == 64 && r == 3 && out->op == GGML_OP_VIEW &&
+            out->src[0]->op == GGML_OP_GATED_DELTA_NET) {
+        ggml_gated_delta_net_set_gdp_layout(out->src[0], v, r);
+    }
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));

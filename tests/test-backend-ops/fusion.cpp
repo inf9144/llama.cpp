@@ -2394,6 +2394,143 @@ struct test_gdn_prologue : public test_case {
 };
 
 // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
+// GDP keeps the padded GDN ABI, but only 64 state columns are live and
+// only the last of three recurrent updates has a query. Exercise all output
+// bytes, including the zero padding and the pending inputs written by fusion.
+struct test_nemo_gdp : public test_case {
+    static constexpr int64_t S = 128;
+    static constexpr int64_t P = 12;
+    const int64_t H, T, B, K;
+    const bool replay, keep, fused;
+    std::vector<ggml_tensor *> verify;
+
+    test_nemo_gdp(int64_t heads, int64_t tokens, int64_t seqs, int64_t snapshots,
+                  bool replay, bool keep, bool fused)
+        : H(heads), T(3*tokens), B(seqs), K(snapshots), replay(replay), keep(keep), fused(fused) {}
+
+    std::string op_desc(ggml_tensor *) override { return "NEMO_GDP"; }
+    std::string vars() override { return VARS_TO_STR7(H, T, B, K, replay, keep, fused); }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+    double max_nmse_err(ggml_backend_t) override { return 1e-6; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        const auto tensor = [&](const char * name, int64_t x, int64_t y, int64_t z, int64_t w) {
+            auto * t = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, x, y, z, w);
+            ggml_set_name(t, name);
+            return t;
+        };
+        auto * q = tensor("gdp_q", S, H, T, B);
+        auto * k = tensor("gdp_k", S, H, T, B);
+        auto * v = tensor("gdp_v", S, H, T, B);
+        auto * g = tensor("gdp_g", 1, H, T, B);
+        auto * b = tensor("gdp_b", 1, H, T, B);
+        auto * s = tensor("gdp_state", S, S, H, B);
+        ggml_tensor * out;
+        if (replay) {
+            auto * pk = tensor("gdp_pk", S, H, P, B);
+            auto * pv = tensor("gdp_pv", S, H, P, B);
+            auto * pgb = tensor("gdp_pgb", 1, H, 2*P, B);
+            auto * nr = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B);
+            ggml_set_name(nr, "gdp_reps");
+            out = ggml_gated_delta_net_ext(ctx, q, k, v, g, b, s, pk, pv, pgb, nr, keep);
+        } else {
+            out = ggml_gated_delta_net(ctx, q, k, v, g, b, s, K, 1);
+        }
+        ggml_gated_delta_net_set_gdp_layout(out, 64, 3);
+
+        if (!fused) {
+            verify.push_back(out);
+            return out;
+        }
+
+        // Separate state/pending read and write buffers, as in the actual replay graph.
+        const int64_t D = S*S*H;
+        const int64_t N = std::min(T, K);
+        const size_t row = ggml_row_size(GGML_TYPE_F32, D);
+        const auto store = [&](ggml_tensor * src, ggml_tensor * dst) {
+            auto * st = ggml_cpy(ctx, src, dst);
+            if (gf) {
+                ggml_build_forward_expand(gf, st);
+            }
+            verify.push_back(st);
+        };
+        auto * cs = tensor("gdp_dst_state", D, B+1, N, 1);
+        store(ggml_view_3d(ctx, out, D, B, N, row, B*row, S*H*T*B*sizeof(float)),
+              ggml_view_3d(ctx, cs, D, B, N, row, (B+1)*row, row));
+
+        if (replay) {
+            auto * ck = tensor("gdp_dst_k", S, H, P, B+1);
+            auto * cv = tensor("gdp_dst_v", S, H, P, B+1);
+            auto * cgb = tensor("gdp_dst_gb", 1, H, 2*P, B+1);
+            const int64_t n = std::min(T, P);
+            const auto pending = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0) {
+                store(ggml_view_4d(ctx, x, x->ne[0], H, n, B, x->nb[1], x->nb[2], x->nb[3], 0),
+                      ggml_view_4d(ctx, c, x->ne[0], H, n, B, c->nb[1], c->nb[2], c->nb[3], c->nb[3] + t0*c->nb[2]));
+            };
+            pending(k, ck, 0);
+            pending(v, cv, 0);
+            pending(g, cgb, 0);
+            pending(b, cgb, P);
+        }
+        auto * attn = ggml_dup(ctx, ggml_view_4d(ctx, out, S, H, T, B,
+                    S*sizeof(float), S*H*sizeof(float), S*H*T*sizeof(float), 0));
+        verify.push_back(attn);
+        return attn;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(0x474450);
+        std::uniform_real_distribution<float> u(0.0f, 1.0f);
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src) {
+                continue;
+            }
+            const std::string name = t->name;
+            if (name == "gdp_reps") {
+                std::vector<int32_t> n(B);
+                for (int64_t j = 0; j < B; ++j) {
+                    n[j] = j % 2 == 0 ? (keep ? 6 : P) : 0;
+                }
+                ggml_backend_tensor_set(t, n.data(), 0, n.size()*sizeof(int32_t));
+                continue;
+            }
+            std::vector<float> a(ggml_nelements(t));
+            for (int64_t i = 0; i < (int64_t) a.size(); ++i) {
+                const int64_t step = i/(t->ne[0]*t->ne[1]) % t->ne[2];
+                float f = 2*u(rng)-1;
+                if (name == "gdp_q" && step % 3 != 2) {
+                    f = 0;
+                } else if ((name == "gdp_v" || name == "gdp_pv") && i % S >= 64) {
+                    f = 0;
+                } else if (name == "gdp_state") {
+                    f = (i/S) % S >= 64 ? 0 : f*0.05f;
+                } else if (name == "gdp_g") {
+                    f = step % 3 == 0 ? -0.125f*u(rng) : 0;
+                } else if (name == "gdp_pgb") {
+                    f = step >= P ? u(rng) : (step % 3 == 0 ? -0.125f*u(rng) : 0);
+                } else if (name == "gdp_b") {
+                    f = u(rng);
+                } else if (name.find("gdp_dst_") == 0) {
+                    f = 0.125f; // sentinel: padding must actually be written
+                }
+                a[i] = f;
+            }
+            if (name == "gdp_q" || name == "gdp_k" || name == "gdp_pk") {
+                for (size_t i = 0; i < a.size(); i += S) {
+                    float n2 = 0.0f;
+                    for (int64_t j = 0; j < S; ++j) { n2 += a[i+j]*a[i+j]; }
+                    if (n2 > 0) {
+                        for (int64_t j = 0; j < S; ++j) { a[i+j] /= sqrtf(n2); }
+                    }
+                }
+            }
+            ggml_backend_tensor_set(t, a.data(), 0, a.size()*sizeof(float));
+        }
+    }
+};
+
 struct test_gated_delta_net_cache_fusion : public test_case {
     const ggml_type type;
 
@@ -5465,6 +5602,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_ssm_conv_state(1024, 130, 2, false, false, GGML_TYPE_BF16));
 
     // gdn + its inputs + the stores fusion; with replay and 5 tokens, or without it and 65 tokens, it is not fused
+    // Actual GDP width and step count; keep, commit, snapshots, prefill and both cache fusion forms.
+    test_cases.emplace_back(new test_nemo_gdp(24, 4, 1, 1, true,  true,  true));
+    test_cases.emplace_back(new test_nemo_gdp( 4, 2, 2, 1, true,  false, true));
+    test_cases.emplace_back(new test_nemo_gdp( 4, 1, 2, 1, true,  true,  false));
+    test_cases.emplace_back(new test_nemo_gdp(24, 32, 1, 1, true, false, true));
+    test_cases.emplace_back(new test_nemo_gdp( 2, 1024, 1, 1, true, false, true));
+    test_cases.emplace_back(new test_nemo_gdp( 4, 2, 2, 3, false, false, true));
+    test_cases.emplace_back(new test_nemo_gdp( 4, 1, 1, 1, false, false, false));
+
     test_cases.emplace_back(new test_gdn_prologue(2,  2,  4, 1, true,  true,  false));
     test_cases.emplace_back(new test_gdn_prologue(16, 3,  4, 1, true,  true,  false));
     test_cases.emplace_back(new test_gdn_prologue(16, 3,  1, 1, true,  false, false));

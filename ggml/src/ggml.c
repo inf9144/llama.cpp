@@ -6793,6 +6793,17 @@ struct ggml_tensor * ggml_gated_delta_net(
     return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, K, n_rs_batch, false);
 }
 
+void ggml_gated_delta_net_set_gdp_layout(struct ggml_tensor * tensor, int32_t active_cols, int32_t n_steps) {
+    GGML_ASSERT(tensor && tensor->op == GGML_OP_GATED_DELTA_NET);
+    GGML_ASSERT(active_cols > 0 && active_cols < tensor->src[2]->ne[0]);
+    GGML_ASSERT(n_steps > 1 && tensor->src[2]->ne[2] % n_steps == 0);
+    GGML_ASSERT(tensor->src[3]->ne[0] == 1);
+    // The graph builder promises the zero structure, including the recurrent cache.
+    // These are optional hints, not new tensor shapes or a different GGML operation.
+    ggml_set_op_params_i32(tensor, 4, active_cols);
+    ggml_set_op_params_i32(tensor, 5, n_steps);
+}
+
 // ggml_lightning_indexer
 
 struct ggml_tensor * ggml_lightning_indexer(

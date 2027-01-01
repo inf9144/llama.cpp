@@ -120,6 +120,10 @@ def make_plan(args):
             cases.extend(Case(args.quant[0] if args.quant else "IQ3_XXS", args.short_context,
                               args.long_draft, placement, "optimize", opt_variant=variant)
                          for variant in ("baseline", "fusion", "lowbit"))
+        elif phase == "gdp":
+            cases.extend(Case(args.quant[0] if args.quant else "IQ3_XXS", args.short_context,
+                              args.long_draft, placement, "gdp", opt_variant=variant)
+                         for variant in ("gdp-baseline", "gdp-candidate"))
         elif phase == "vision":
             cases.append(Case(args.quant[0] if args.quant else "IQ3_XXS", args.short_context,
                               args.long_draft, placement, "vision"))
@@ -145,9 +149,14 @@ def kernel_env(case):
     values = {"LLAMA_NEMO_INDEXER_TILE": case.indexer_tile,
               "LLAMA_NEMO_INDEXER_BACKEND_TILE": case.indexer_backend_tile,
               "LLAMA_NEMO_SPARSE_MIN_KV": case.sparse_min_kv}
-    if case.opt_variant:
+    if case.workload == "gdp":
+        # Isolate GDP; the already validated production optimizations stay on.
+        values.update(GGML_HIP_NEMO_FUSIONS=1, GGML_HIP_MMB_LOWBIT=1,
+                      GGML_HIP_NEMO_GDP=int(case.opt_variant == "gdp-candidate"))
+    elif case.opt_variant:
         values.update(GGML_HIP_NEMO_FUSIONS=int(case.opt_variant != "baseline"),
-                      GGML_HIP_MMB_LOWBIT=int(case.opt_variant == "lowbit"))
+                      GGML_HIP_MMB_LOWBIT=int(case.opt_variant == "lowbit"),
+                      GGML_HIP_NEMO_GDP=0)
     return {key: None if value is None else str(value) for key, value in values.items()}
 
 
@@ -248,7 +257,7 @@ def server(command, env, folder, args, suffix=""):
                                    "GGML_ROCM_MALLOC_STAGE_POOL_MIB", "LLAMA_MOE_CACHE_TRACE", "LLAMA_NEMO_INDEXER_TILE", "LLAMA_NEMO_INDEXER_BACKEND_TILE", "LLAMA_NEMO_SPARSE_MIN_KV",
                                    "LLAMA_MOE_CACHE_IN_GRAPH", "HSA_ENABLE_SDMA", "HSA_ENABLE_PEER_SDMA",
                                    "GGML_CUDA_DISABLE_GRAPHS", "GGML_CUDA_DISABLE_FUSION",
-                                   "GGML_HIP_NEMO_FUSIONS", "GGML_HIP_MMB_LOWBIT") if key in env}})
+                                   "GGML_HIP_NEMO_FUSIONS", "GGML_HIP_MMB_LOWBIT", "GGML_HIP_NEMO_GDP") if key in env}})
     stop = threading.Event()
     tune_limits = args.tune_reserve if args.phase == "tune" else {}
     initial = memory_sample()
@@ -712,10 +721,15 @@ def run_case(args, env, binary, case, folder, cache_dir):
                 "direct sparse attention layer" in line for line in result["kernel_graph_markers"]):
             result["kernel_dispatch_warning"] = "Sparse candidate was requested but no sparse graph selection marker was logged"
 
-    if case.workload == "optimize":
+    if case.workload in ("optimize", "gdp"):
         markers = [line for line in (folder / "server.log").read_text(errors="replace").splitlines()
-                   if "Nemo HIP fusion:" in line or "Nemo HIP lowbit MMB:" in line]
+                   if "Nemo HIP fusion:" in line or "Nemo HIP lowbit MMB:" in line or "Nemo HIP GDP:" in line]
         result["optimization_markers"] = markers
+        if case.workload == "gdp":
+            gdp_markers = [line for line in markers if "Nemo HIP GDP:" in line]
+            result["gdp_markers"] = gdp_markers
+            if bool(gdp_markers) != (case.opt_variant == "gdp-candidate"):
+                raise RuntimeError(f"GDP dispatch mismatch for {case.opt_variant}; inspect server.log")
         bench = result["bench"]
         say(f"PP {bench['cold'].get('prompt_per_second', 0):.2f} t/s, "
             f"TG cold {bench['cold'].get('predicted_per_second', 0):.2f} t/s, "
@@ -776,7 +790,8 @@ def compare_optimizations(results):
     variants = {e["case"]["opt_variant"]: e["result"] for e in results
                 if e["status"] == "ok" and e["case"].get("opt_variant")}
     pairs = []
-    for a, b in (("baseline", "fusion"), ("fusion", "lowbit"), ("baseline", "lowbit")):
+    for a, b in (("baseline", "fusion"), ("fusion", "lowbit"), ("baseline", "lowbit"),
+                 ("gdp-baseline", "gdp-candidate")):
         if a not in variants or b not in variants:
             continue
         x, y = variants[a], variants[b]
@@ -863,7 +878,7 @@ def int_list(text):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--phase", choices=("quick","matrix","compat","long","ssd","vision","profile","tune","accept","optimize","all"), default="quick")
+    p.add_argument("--phase", choices=("quick","matrix","compat","long","ssd","vision","profile","tune","accept","optimize","gdp","all"), default="quick")
     p.add_argument("--quant", action="append", choices=QUANTS)
     p.add_argument("--case", help="Run only labels containing this substring (use --dry-run to list)")
     p.add_argument("--placement", choices=("auto","resident","cache"), default="auto")
@@ -965,13 +980,13 @@ def main():
         except ValueError:
             p.error("tune needs one unique --tune-reserve PCI=MiB per inference GPU (>=128 MiB)")
         args.tune_reserve = reserves
-    if args.phase == "optimize":
+    if args.phase in ("optimize", "gdp"):
         if args.kernel_ab or args.indexer_tiles is not None or args.indexer_backend_tiles is not None or args.sparse_min_kv is not None:
-            p.error("optimize uses the compiled automatic indexer/sparse policy")
+            p.error(f"{args.phase} uses the compiled automatic indexer/sparse policy")
         if args.placement == "resident" or not args.cache_mib:
-            p.error("optimize requires cache placement and a fixed --cache-mib")
+            p.error(f"{args.phase} requires cache placement and a fixed --cache-mib")
         if args.trace or args.measure:
-            p.error("optimize measures the normal production path, without routing traces or instrumentation")
+            p.error(f"{args.phase} measures the normal production path, without routing traces or instrumentation")
     if args.phase == "accept":
         if (not args.accept_depths or args.accept_depths != sorted(set(args.accept_depths)) or
                 min(args.accept_depths) < 4096 or
@@ -1027,7 +1042,7 @@ def main():
         env.pop("GGML_ROCM_MALLOC_STAGE_POOL_TENSOR",None)
         if not args.binary:
             targets=("llama-server",)+(() if args.skip_tests else TESTS)
-            if args.phase == "optimize" and not args.skip_tests:
+            if args.phase in ("optimize", "gdp") and not args.skip_tests:
                 targets += ("test-backend-ops",)
             build_targets(ROOT,args.build_dir.resolve(),env,args.jobs,args.measure,targets,
                           extra=("-DLLAMA_BUILD_TOOLS=ON","-DLLAMA_BUILD_SERVER=ON","-DLLAMA_BUILD_TESTS=ON",
@@ -1067,6 +1082,24 @@ def main():
                     if missing:
                         # Keep the real-model benchmark; the handoff will show which matcher/dispatcher did not fire.
                         say(f"GPU regression: missing dispatch markers: {missing}")
+            elif args.phase == "gdp":
+                test_env = dict(env, GGML_HIP_NEMO_FUSIONS="1", GGML_HIP_MMB_LOWBIT="1", GGML_HIP_NEMO_GDP="1")
+                for device in dict.fromkeys(args.devices.split(",") + [args.draft_device]):
+                    name = f"test-nemochonk-gdp-{device}"
+                    say(f"GPU regression: {name}")
+                    path = folder / f"{name}.log"
+                    with path.open("wb") as log:
+                        subprocess.run([str(binary.parent/"test-backend-ops"), "test", "-b", device, "-o", "NEMO_GDP"],
+                                       cwd=ROOT, env=test_env, stdout=log, stderr=subprocess.STDOUT,
+                                       timeout=600, check=True)
+                    log_text = path.read_text(errors="replace")
+                    expected = [f"Nemo HIP GDP: 64/128 columns, three steps ({v})" for v in
+                                ("replay", "replay + fused state", "replay + fused pending", "no replay")]
+                    missing = [marker for marker in expected if marker not in log_text]
+                    report["tests"][name] = {"passed": not missing, "missing_dispatch_markers": missing}
+                    save()
+                    if missing:
+                        raise RuntimeError(f"{name}: GDP dispatch missing: {missing}")
             elif any(c.indexer_tile or c.indexer_backend_tile != 0 or c.sparse_min_kv != 0 for c in cases):
                 for device in dict.fromkeys(args.devices.split(",") + [args.draft_device]):
                     name = f"test-nemochonk-indexer-{device}"
@@ -1094,7 +1127,7 @@ def main():
                 save()
         report["comparisons"]=compare_cases(report["cases"])
         report["indexer_comparisons"]=compare_indexers(report["cases"])
-        if args.phase == "optimize":
+        if args.phase in ("optimize", "gdp"):
             report["optimization_comparisons"] = compare_optimizations(report["cases"])
         if args.phase == "tune":
             report["tune_ranked"] = sorted([

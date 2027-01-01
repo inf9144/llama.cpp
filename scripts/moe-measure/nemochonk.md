@@ -525,3 +525,38 @@ The two environment variables are diagnostic controls for the crossover:
 previous path. Neither is required in production. Existing MMVQ small-batch
 decode behavior is unchanged. For testing another architecture, the opt-out
 allows a controlled comparison with the previous dispatch policy.
+
+## GDP (Gated DeltaProduct) RDNA3 experiment
+
+NemoChonk's 128-dimensional keys/queries and 64-dimensional values use a
+square GDN state with 64 permanently zero columns. Each real token has three
+delta updates: the log gate is nonzero only at the first, and the query is
+nonzero only at the last. The graph explicitly annotates these invariants.
+The candidate assigns GPU lanes only to the 64 active columns, omits the
+zero query readouts and redundant gate exponentials, and still performs all
+three recurrent updates. It materializes the padded zeros in attention,
+state snapshots, and pending values, including the fused cache-store path.
+It retains the existing padding, data types, and state/cache serialization
+layout. No SSD cache format migration is necessary.
+
+For now the candidate is opt-in via `GGML_HIP_NEMO_GDP=1` on RDNA3 F32
+scalar-gate GDN with the explicit 64/128, three-step hint and either replay
+or at most 12 recurrent steps. Long non-replay prefill and other layouts
+keep their existing dispatch. `--phase gdp` runs only the already optimized
+production baseline and the GDP candidate, with a fixed VRAM budget and MTP3.
+Before benchmarking, it checks the seven targeted GDP tests on each GPU
+against CPU, including keep/commit, replay, snapshots, pending-store
+fusion and an actual 1024-token-shaped prefill. The test stops if the
+candidate dispatch markers for replay, fused stores, or no replay are absent.
+The model benchmark records cold/warm timings, token parity, VRAM/GTT, and
+dispatch evidence. Start with a short 32k fill; do not repeat the expensive
+long-context acceptance until the short crossover and correctness pass.
+
+```bash
+python scripts/moe-measure/nemochonk_ab.py \
+  --phase gdp --quant IQ3_XXS --placement cache \
+  --short-context 500000 --prompt-tokens 32768 --completion 512 \
+  --tensor-split 58,42 --cpu-moe-layers 24 --cache-mib 14304,0 \
+  --batch 1024 --ubatch 1024 --draft-ubatch 128 --long-draft 3 \
+  --rocm /opt/rocm --build-dir build-rocm-nemochonk-system --jobs 28 --offline
+```

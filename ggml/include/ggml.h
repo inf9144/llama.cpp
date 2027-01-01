@@ -2571,6 +2571,18 @@ extern "C" {
             int64_t               K,
             int64_t               n_rs_batch);
 
+    // Optional structural promise for GDP models using the padded GDN representation:
+    // - value columns [active_cols, S_v) of v, state and pending v are zero;
+    // - q is zero except for the last substep in each group of n_steps;
+    // - the scalar log-gate is zero except for the first substep in each group
+    //   (including pending gates, starting at substep zero).
+    // All tensors retain their original shapes and the output still contains every
+    // intermediate readout and the full state. Backends may ignore this hint.
+    GGML_API void ggml_gated_delta_net_set_gdp_layout(
+            struct ggml_tensor * tensor,
+            int32_t active_cols,
+            int32_t n_steps);
+
     // DSA lightning indexer
     //
     // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]
