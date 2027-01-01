@@ -36,6 +36,7 @@
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
+#include "ggml-cuda/nemochonk-gdp.cuh"
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmb.cuh"
 #include "ggml-cuda/mmvf.cuh"
@@ -4670,6 +4671,13 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
         case GGML_OP_CUSTOM:
+#ifdef GGML_USE_HIP
+            if (ggml_cuda_is_native_gdp(op)) {
+                const auto & info = ggml_cuda_info().devices[dev_ctx->device];
+                return GGML_CUDA_CC_IS_RDNA3_0(info.cc) && info.warp_size == 32 &&
+                       ggml_cuda_native_gdp_supported(op);
+            }
+#endif
             return ggml_cuda_internal_op_supported(op);
         case GGML_OP_SLEEP:
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || defined(GGML_USE_HGGC)

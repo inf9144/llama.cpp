@@ -445,30 +445,48 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
         g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
     }
 
-    // decay on the first update, read on the last one
-    q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
-    g = ggml_pad(ctx0, ggml_reshape_3d(ctx0, g, h, 1, n_tokens), 0, r - 1, 0, 0);
-
-    // the delta-net kernel expects a square state
-    value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
     auto * states = inp->mctx->get_s_l(il);
-    auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
-    auto * out = build_recurrent_attn(inp, states,
-            ggml_reshape_4d(ctx0, q,     d, h, t*r, s),
-            ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
-            ggml_reshape_4d(ctx0, value, d, h, t*r, s),
-            ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
-            ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
-    // GDP zero-pads V from 64 to 128, queries are present only at the
-    // last of the three updates, and decay only at the first. The state
-    // starts zero and these padded columns stay zero across replay/rollback.
-    // The GDN result is the backing tensor of the attention output view.
-    if (d == 128 && v == 64 && r == 3 && out->op == GGML_OP_VIEW &&
-            out->src[0]->op == GGML_OP_GATED_DELTA_NET) {
-        ggml_gated_delta_net_set_gdp_layout(out->src[0], v, r);
+    const bool native_gdp = d != v && states->ne[0] == d*v*h;
+    ggml_tensor * out;
+    if (native_gdp) {
+        GGML_ASSERT(cparams.rs_replay && d == 128 && v == 64 && r == 3);
+        // Keep only the real columns and the real queries/gates. Q/K are
+        // normally contiguous after L2 normalization; V is a strided view
+        // into mixed and needs packing without padding. Match the baseline
+        // F32 recurrence, including if a backend supplies BF16 intermediates.
+        const auto packed = [&](ggml_tensor * a, int64_t width, int64_t steps) {
+            if (a->type != GGML_TYPE_F32) {
+                a = ggml_cast(ctx0, a, GGML_TYPE_F32);
+            }
+            return ggml_is_contiguous(a)
+                    ? ggml_reshape_4d(ctx0, a, width, h, steps, s)
+                    : ggml_cont_4d(ctx0, a, width, h, steps, s);
+        };
+        auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, states->ne[0], s), d, v, h, s);
+        out = build_recurrent_attn(inp, states,
+                packed(q, d, t), packed(k, d, t*r), packed(value, v, t*r),
+                packed(g, 1, t), packed(beta, 1, t*r), state, il);
+        out = ggml_reshape_2d(ctx0, out, v*h, n_tokens);
+    } else {
+        // The reference GDN uses a square state, with decay on the first
+        // update, readout on the last one, and zero-padded value columns.
+        q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
+        g = ggml_pad(ctx0, ggml_reshape_3d(ctx0, g, h, 1, n_tokens), 0, r - 1, 0, 0);
+        value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
+        auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
+        out = build_recurrent_attn(inp, states,
+                ggml_reshape_4d(ctx0, q,     d, h, t*r, s),
+                ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
+                ggml_reshape_4d(ctx0, value, d, h, t*r, s),
+                ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
+                ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
+        if (d == 128 && v == 64 && r == 3 && out->op == GGML_OP_VIEW &&
+                out->src[0]->op == GGML_OP_GATED_DELTA_NET) {
+            ggml_gated_delta_net_set_gdp_layout(out->src[0], v, r);
+        }
+        out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
+        out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
     }
-    out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
-    out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);

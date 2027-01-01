@@ -235,13 +235,18 @@ static void launch_native(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     }();
     static const int requested_warps = [] {
         const char * e = getenv("GGML_HIP_NEMO_GDP_WARPS");
-        const int w = e ? atoi(e) : 2;
-        GGML_ASSERT(w == 0 || w == 1 || w == 2 || w == 4);
+        const int w = e ? atoi(e) : -1;
+        GGML_ASSERT(w == -1 || w == 0 || w == 1 || w == 2 || w == 4);
         return w;
     }();
     const auto & dev = ggml_cuda_info().devices[ctx.device];
-    int warps = requested_warps ? requested_warps : 4;
-    if (!requested_warps) {
+    GGML_ASSERT(GGML_CUDA_CC_IS_RDNA3_0(dev.cc) && dev.warp_size == 32);
+    // gfx1100 (Navi31) has more CUs and benefits from two waves per CTA;
+    // gfx1101 (Navi32) slightly favors four for prefill. The decode timings
+    // were effectively tied. Use CU count rather than the device ordinal.
+    int warps = requested_warps < 0 ? (dev.nsm >= 80 ? 2 : 4) :
+                requested_warps ? requested_warps : 4;
+    if (requested_warps == 0) {
         while (warps > 1 && a.H*a.B*(gdp_v/(cols*warps)) < dev.nsm) {
             warps /= 2;
         }
@@ -249,13 +254,14 @@ static void launch_native(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     dim3 grid(a.H, a.B, gdp_v/(cols*warps));
     dim3 block(dev.warp_size, warps, 1);
     auto params = ggml_cuda_kernel_launch_params(grid, block, 0, ctx.stream());
-    static std::atomic<unsigned> seen{0};
+    static std::atomic<unsigned> seen[GGML_CUDA_MAX_DEVICES]{};
     const unsigned bit = fused ? 1u : cache ? 2u : 4u;
-    if (!(seen.load(std::memory_order_relaxed) & bit) &&
-            !(seen.fetch_or(bit, std::memory_order_relaxed) & bit)) {
-        GGML_LOG_INFO("Nemo HIP native GDP: 128x64, three steps (%s), cols=%d warps=%d (0=auto)\n",
+    auto & marker = seen[ctx.device];
+    if (!(marker.load(std::memory_order_relaxed) & bit) &&
+            !(marker.fetch_or(bit, std::memory_order_relaxed) & bit)) {
+        GGML_LOG_INFO("Nemo HIP native GDP: 128x64, three steps (%s), cols=%d warps=%d (0=auto), device=%d actual_warps=%d\n",
                       fused ? "replay + fused pending" : cache ? "replay + fused state" : "replay",
-                      cols, requested_warps);
+                      cols, requested_warps < 0 ? warps : requested_warps, ctx.device, warps);
     }
 #define LAUNCH(COLS) \
     if (fused) { ggml_cuda_kernel_launch(native_gdp_kernel<COLS, true>, params, a); } \

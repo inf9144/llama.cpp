@@ -2,6 +2,7 @@
 
 #include "llama-impl.h"
 #include "llama-memory-recurrent.h"
+#include "llama-nemochonk-gdp.h"
 
 llm_build_delta_net_base::llm_build_delta_net_base(const llm_graph_params & params) : llm_graph_context(params) {}
 
@@ -230,15 +231,22 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     const int64_t H_v = v->ne[1];
     const int64_t g0  = g->ne[0];
 
-    const size_t row_size = ggml_row_size(ssm_states_all->type, hparams.n_embd_s());
+    const int64_t D = ssm_states_all->ne[0];
+    const size_t row_size = ssm_states_all->nb[1];
 
     const int64_t n_steps  = hparams.ssm_householder_count > 0 ? hparams.ssm_householder_count : 1;
     const int64_t n_tokens = v->ne[2];
     const int64_t n_pend   = (cparams.n_rs_seq + 1)*n_steps;
-
+    // A compact NemoChonk state is selected at cache allocation, not while
+    // building a graph. Other delta-net variants remain square.
+    const bool native_gdp = S_k == 128 && S_v == 64 && n_steps == 3 && D == S_k*S_v*H_v;
+    const int64_t n_gate = native_gdp ? n_pend/n_steps : n_pend;
+    const int64_t n_read = native_gdp ? n_seq_tokens : n_tokens;
     GGML_ASSERT(n_tokens == n_seq_tokens*n_steps);
+    GGML_ASSERT(S_k == S_v || native_gdp);
+    GGML_ASSERT(!native_gdp || (H_k == H_v && g0 == 1 && q->ne[2] == n_read && g->ne[2] == n_read));
 
-    // the pending inputs of the cells: k [S_k, H_k, n_pend], v [S_v, H_v, n_pend], gb [g0, H_v, 2*n_pend] (the gates,
+    // the pending inputs of the cells: k [S_k, H_k, n_pend], v [S_v, H_v, n_pend], gb [g0, H_v, n_gate+n_pend] (the gates,
     // then the betas). The views of the ubatch cells keep the strides of these 4D views, so that -sm tensor can split
     // them by heads
     ggml_tensor * spk  = mctx_cur->get_spk_l(il);
@@ -247,7 +255,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     ggml_tensor * ck  = ggml_reshape_4d(ctx0, spk,  S_k, H_k,   n_pend, spk->ne[1]);
     ggml_tensor * cv  = ggml_reshape_4d(ctx0, spv,  S_v, H_v,   n_pend, spv->ne[1]);
-    ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
+    ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, n_gate+n_pend, spgb->ne[1]);
 
     const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
         // the gdn op can store the new inputs into these rows while it replays them, so it reads a copy
@@ -260,38 +268,39 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     const bool keep = rs_replay_keep(cparams, n_seq_tokens);
 
-    ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
+    ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, D, n_seqs, row_size, kv_head*row_size);
 
     // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its first n_pend tokens
     const auto store_inputs = [&]() {
-        const int64_t n_st = std::min(n_seq_tokens*n_steps, n_pend);
-
-        const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0) {
+        const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0, int64_t capacity) {
+            const int64_t n_st = std::min(x->ne[2], capacity);
             ggml_tensor * x_st = ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], n_st, n_seqs, x->nb[1], x->nb[2], x->nb[3], 0);
             ggml_tensor * dst  = ggml_view_4d(ctx0, c, x->ne[0], x->ne[1], n_st, n_seqs, c->nb[1], c->nb[2], c->nb[3],
                     kv_head*c->nb[3] + t0*c->nb[2]);
             ggml_build_forward_expand(gf, ggml_cpy(ctx0, x_st, dst));
         };
 
-        store(k, ck,  0);
-        store(v, cv,  0);
-        store(g, cgb, 0);
-        store(b, cgb, n_pend);
+        store(k, ck,  0, n_pend);
+        store(v, cv,  0, n_pend);
+        store(g, cgb, 0, n_gate);
+        store(b, cgb, n_gate, n_pend);
     };
 
     // the gdn op replays the kept pending tokens, then runs the new tokens
-    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
+    ggml_tensor * result = native_gdp
+            ? llama_nemochonk_gdp_native(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep)
+            : ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
 
-    ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_tokens, n_seqs,
+    ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_read, n_seqs,
             ggml_row_size(result->type, S_v),
             ggml_row_size(result->type, S_v*H_v),
-            ggml_row_size(result->type, S_v*H_v*n_tokens), 0);
+            ggml_row_size(result->type, S_v*H_v*n_read), 0);
     cb(output, "attn_output", il);
 
     // keep: the state after the replay, else the final state
-    ggml_tensor * new_state = ggml_view_2d(ctx0, result, hparams.n_embd_s(), n_seqs,
-            ggml_row_size(result->type, hparams.n_embd_s()),
-            ggml_row_size(result->type, S_v*H_v*n_tokens*n_seqs));
+    ggml_tensor * new_state = ggml_view_2d(ctx0, result, D, n_seqs,
+            ggml_row_size(result->type, D),
+            ggml_row_size(result->type, S_v*H_v*n_read*n_seqs));
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
 
     store_inputs();

@@ -1,6 +1,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "../src/llama-nemochonk-gdp.h"
 
 #include <algorithm>
 #include <array>
@@ -167,12 +168,8 @@ struct branch {
         const int64_t G = native ? P/3 : P;
         const int64_t state_size = S*C*H;
         if (native) {
-            ggml_tensor * args[] = {in.q, in.k, in.v, in.g, in.b, in.state, in.pk, in.pv, in.pgb};
-            gdn = ggml_custom_4d(ctx, GGML_TYPE_F32, C*H, Q+S, 1, 1, args, 9,
-                                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_nemo_gdp_native"));
-            static_assert(GGML_MAX_SRC == 10);
-            gdn->src[9] = in.nr;
-            gdn->op_params[GGML_INTERNAL_OP_PARAMS] = keep;
+            gdn = llama_nemochonk_gdp_native(ctx, in.q, in.k, in.v, in.g, in.b,
+                                            in.state, in.pk, in.pv, in.pgb, in.nr, keep);
         } else {
             gdn = ggml_gated_delta_net_ext(ctx, in.q, in.k, in.v, in.g, in.b, in.state,
                                           in.pk, in.pv, in.pgb, in.nr, keep);

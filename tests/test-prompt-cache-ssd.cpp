@@ -325,6 +325,52 @@ static void test_fingerprint_lora_swa(const std::string & dir) {
     CHECK(cache2.n_entries() == 1, "entry visible again");
 }
 
+// Different recurrent-state representations of the same model: keep old v2
+// caches readable, but never offer them to the new v3 layout. Also exercise
+// header parsing when a mismatching file is copied into the wrong namespace.
+static void test_fingerprint_state_layout(const std::string & dir) {
+    const auto legacy_fp = make_fp();
+    auto native_fp = legacy_fp;
+    native_fp.state_layout_tgt = 0x0123456789abcdefULL;
+    native_fp.state_layout_dft = 0xabcdef0123456789ULL;
+    const auto legacy_state = make_state({10, 11, 12}, 37, 0);
+    const auto native_state = make_state({20, 21, 22}, 23, 7);
+    server_prompt_cache_ssd legacy(dir, 0);
+    CHECK(legacy.init(legacy_fp), "init v2");
+    CHECK(legacy.save(legacy_state), "save v2");
+
+    server_prompt_cache_ssd native(dir, 0);
+    CHECK(native.init(native_fp), "init v3");
+    CHECK(native.model_dir() != legacy.model_dir(), "native layout has distinct namespace");
+    CHECK(native.n_entries() == 0, "legacy not indexed as native");
+    CHECK(native.save(native_state), "save v3");
+
+    // One file per layout, even if a file has been manually misplaced.
+    const auto old_file = std::filesystem::directory_iterator(legacy.model_dir())->path();
+    const auto new_file = std::filesystem::directory_iterator(native.model_dir())->path();
+    std::filesystem::copy_file(old_file, std::filesystem::path(native.model_dir()) / old_file.filename());
+    std::filesystem::copy_file(new_file, std::filesystem::path(legacy.model_dir()) / new_file.filename());
+
+    server_prompt_cache_ssd native_read(dir, 0);
+    CHECK(native_read.init(native_fp), "reinit native");
+    CHECK(native_read.n_entries() == 1, "only correct native layout indexed");
+    int lcp = 0;
+    CHECK(native_read.find_best(legacy_state.prompt.tokens, lcp) == nullptr, "v2 rejected in v3 namespace");
+    check_stored_state(native_read, native_state);
+
+    server_prompt_cache_ssd legacy_read(dir, 0);
+    CHECK(legacy_read.init(legacy_fp), "reinit legacy");
+    CHECK(legacy_read.n_entries() == 1, "only legacy layout indexed");
+    CHECK(legacy_read.find_best(native_state.prompt.tokens, lcp) == nullptr, "v3 rejected in v2 namespace");
+    check_stored_state(legacy_read, legacy_state);
+
+    auto changed_draft = native_fp;
+    ++changed_draft.state_layout_dft;
+    server_prompt_cache_ssd draft(dir, 0);
+    CHECK(draft.init(changed_draft), "init different draft layout");
+    CHECK(draft.n_entries() == 0, "draft layout mismatch not indexed");
+}
+
 // test corrupt file handling
 static void test_corrupt(const std::string & dir) {
     const auto fp = make_fp();
@@ -1012,6 +1058,10 @@ int main(int argc, char ** argv) {
     std::filesystem::create_directories(dir4b);
     test_fingerprint_lora_swa(dir4b);
     std::filesystem::remove_all(dir4b);
+
+    const std::string dir4i = make_temp_dir() + "-fp-state-layout";
+    test_fingerprint_state_layout(dir4i);
+    std::filesystem::remove_all(dir4i);
 
     const std::string dir5 = make_temp_dir() + "-tmp";
     std::filesystem::create_directories(dir5);

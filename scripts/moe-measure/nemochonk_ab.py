@@ -124,6 +124,10 @@ def make_plan(args):
             cases.extend(Case(args.quant[0] if args.quant else "IQ3_XXS", args.short_context,
                               args.long_draft, placement, "gdp", opt_variant=variant)
                          for variant in ("gdp-baseline", "gdp-candidate"))
+        elif phase == "native-gdp":
+            cases.extend(Case(args.quant[0] if args.quant else "IQ3_XXS", args.short_context,
+                              args.long_draft, placement, "native-gdp", opt_variant=variant)
+                         for variant in ("native-gdp-baseline", "native-gdp-candidate"))
         elif phase == "vision":
             cases.append(Case(args.quant[0] if args.quant else "IQ3_XXS", args.short_context,
                               args.long_draft, placement, "vision"))
@@ -149,15 +153,21 @@ def kernel_env(case):
     values = {"LLAMA_NEMO_INDEXER_TILE": case.indexer_tile,
               "LLAMA_NEMO_INDEXER_BACKEND_TILE": case.indexer_backend_tile,
               "LLAMA_NEMO_SPARSE_MIN_KV": case.sparse_min_kv}
-    if case.workload == "gdp":
+    if case.workload == "native-gdp":
+        # Candidate exercises actual automatic layout and launch geometry.
+        values.update(GGML_HIP_NEMO_FUSIONS=1, GGML_HIP_MMB_LOWBIT=1,
+                      LLAMA_NEMO_NATIVE_GDP=0 if case.opt_variant == "native-gdp-baseline" else None,
+                      GGML_HIP_NEMO_GDP=0,
+                      GGML_HIP_NEMO_GDP_COLS=None, GGML_HIP_NEMO_GDP_WARPS=None)
+    elif case.workload == "gdp":
         # Isolate GDP; the already validated production optimizations stay on.
         values.update(GGML_HIP_NEMO_FUSIONS=1, GGML_HIP_MMB_LOWBIT=1,
-                      GGML_HIP_NEMO_GDP=int(case.opt_variant == "gdp-candidate"),
+                      LLAMA_NEMO_NATIVE_GDP=0, GGML_HIP_NEMO_GDP=int(case.opt_variant == "gdp-candidate"),
                       GGML_HIP_NEMO_GDP_COLS=4, GGML_HIP_NEMO_GDP_WARPS=0)
     elif case.opt_variant:
         values.update(GGML_HIP_NEMO_FUSIONS=int(case.opt_variant != "baseline"),
                       GGML_HIP_MMB_LOWBIT=int(case.opt_variant == "lowbit"),
-                      GGML_HIP_NEMO_GDP=0)
+                      LLAMA_NEMO_NATIVE_GDP=0, GGML_HIP_NEMO_GDP=0)
     return {key: None if value is None else str(value) for key, value in values.items()}
 
 
@@ -259,7 +269,7 @@ def server(command, env, folder, args, suffix=""):
                                    "LLAMA_MOE_CACHE_IN_GRAPH", "HSA_ENABLE_SDMA", "HSA_ENABLE_PEER_SDMA",
                                    "GGML_CUDA_DISABLE_GRAPHS", "GGML_CUDA_DISABLE_FUSION",
                                    "GGML_HIP_NEMO_FUSIONS", "GGML_HIP_MMB_LOWBIT", "GGML_HIP_NEMO_GDP",
-                                   "GGML_HIP_NEMO_GDP_COLS", "GGML_HIP_NEMO_GDP_WARPS") if key in env}})
+                                   "GGML_HIP_NEMO_GDP_COLS", "GGML_HIP_NEMO_GDP_WARPS", "LLAMA_NEMO_NATIVE_GDP") if key in env}})
     stop = threading.Event()
     tune_limits = args.tune_reserve if args.phase == "tune" else {}
     initial = memory_sample()
@@ -685,9 +695,14 @@ def run_case(args, env, binary, case, folder, cache_dir):
         cmd = [profiler, *trace_args, "--output-format", "csv",
                "--output-directory", str(folder / "gpu-raw"), "--", *cmd]
     result = {}
+    native_candidate = case.opt_variant == "native-gdp-candidate"
     restore = prepare_accept_restore(args, binary, case, cmd, cache_dir) if args.restore_accept else None
     with server(cmd, local_env, folder, args) as http:
         http.request("props", "/props")
+        if case.workload == "native-gdp":
+            layout_enabled = "NemoChonk native GDP state layout 128x64" in (folder / "server.log").read_text(errors="replace")
+            if layout_enabled != native_candidate:
+                raise RuntimeError(f"Native GDP layout mismatch for {case.opt_variant}; stopping before context fill")
         ready_to_bench = True
         if case.workload == "tune":
             gpu_mem = memory_sample()["gpus"]
@@ -712,7 +727,10 @@ def run_case(args, env, binary, case, folder, cache_dir):
                 result["compaction"] = compaction(http, args, case, long=True)
             elif case.workload == "bench" and args.compaction_smoke:
                 result["compaction"] = compaction(http, args, case)
-            if case.workload == "ssd":
+            if case.workload == "ssd" or native_candidate:
+                # Keep the performance data even if a later SSD smoke fails.
+                if native_candidate:
+                    write_json(folder / "native-gdp-bench.json", result)
                 # Displace the active slot to persist its long prompt before restarting.
                 http.request("ssd-displace", "/completion", dict(request, prompt="An unrelated request.", n_predict=4))
     if case.sparse_min_kv != 0 or case.indexer_backend_tile != 0:
@@ -723,29 +741,62 @@ def run_case(args, env, binary, case, folder, cache_dir):
                 "direct sparse attention layer" in line for line in result["kernel_graph_markers"]):
             result["kernel_dispatch_warning"] = "Sparse candidate was requested but no sparse graph selection marker was logged"
 
-    if case.workload in ("optimize", "gdp"):
+    if case.workload in ("optimize", "gdp", "native-gdp"):
         markers = [line for line in (folder / "server.log").read_text(errors="replace").splitlines()
-                   if "Nemo HIP fusion:" in line or "Nemo HIP lowbit MMB:" in line or "Nemo HIP GDP:" in line]
+                   if "Nemo HIP fusion:" in line or "Nemo HIP lowbit MMB:" in line or "Nemo HIP GDP:" in line or "Nemo HIP native GDP:" in line]
         result["optimization_markers"] = markers
         if case.workload == "gdp":
             gdp_markers = [line for line in markers if "Nemo HIP GDP:" in line]
             result["gdp_markers"] = gdp_markers
             if bool(gdp_markers) != (case.opt_variant == "gdp-candidate"):
                 raise RuntimeError(f"GDP dispatch mismatch for {case.opt_variant}; inspect server.log")
+        if case.workload == "native-gdp":
+            native_markers = [line for line in markers if "Nemo HIP native GDP:" in line]
+            result["native_gdp_markers"] = native_markers
+            result["native_gdp_fusions"] = {kind: any(kind in line for line in native_markers)
+                                             for kind in ("replay + fused pending", "replay + fused state")}
+            if bool(native_markers) != native_candidate:
+                raise RuntimeError(f"Native GDP dispatch mismatch for {case.opt_variant}; see server.log")
         bench = result["bench"]
         say(f"PP {bench['cold'].get('prompt_per_second', 0):.2f} t/s, "
             f"TG cold {bench['cold'].get('predicted_per_second', 0):.2f} t/s, "
             f"warm {bench['warm'].get('predicted_per_second', 0):.2f} t/s, "
             f"dispatch markers: {len(markers)}")
-    if case.workload == "ssd" and restore is None:
+    if (case.workload == "ssd" and restore is None) or native_candidate:
+        cache_files = list(cache_dir.rglob("*.lsc"))
+        if native_candidate and not cache_files:
+            raise RuntimeError("native GDP SSD smoke: no persisted snapshot, skip restart")
         with server(cmd, local_env, folder, args, "-restart") as http:
+            before = ssd_metrics(http, "native-ssd-before") if native_candidate else {}
+            if native_candidate and before.get("prompt_cache_ssd_entries", 0) <= 0:
+                raise RuntimeError("native GDP SSD smoke: no indexed snapshot, skip restore fill")
             restored = http.request("ssd-restore", "/completion", request)
-        result["ssd"] = {"restored_timing":restored.get("timings", {}),
-                         "reused_prompt":restored.get("timings", {}).get("cache_n", 0) > 0,
-                         "same_tokens":restored.get("tokens") == result["bench"]["cold_tokens"],
-                         "cache_files":len([p for p in cache_dir.rglob("*") if p.is_file()])}
+            restored_tokens = restored.get("tokens", [])
+            timing = restored.get("timings", {})
+            cached = timing.get("cache_n", 0)
+            result["ssd"] = {"restored_timing":timing, "reused_prompt":cached > 0,
+                             "same_tokens":restored_tokens == result["bench"]["cold_tokens"],
+                             "same_warm_tokens":restored_tokens == result["bench"]["warm_tokens"],
+                             "token_lcp":lcp(restored_tokens, result["bench"]["warm_tokens"]),
+                             "cache_files":len(cache_files)}
+            if native_candidate:
+                # Restore the same 32k request after a server restart. Reuse
+                # must come from the SSD, not merely from the previous slot.
+                after = ssd_metrics(http, "native-ssd-after")
+                hit = after.get("prompt_cache_ssd_hits_total", 0) > before.get("prompt_cache_ssd_hits_total", 0)
+                result["ssd"].update(metrics_before=before, metrics_after=after, hit=hit,
+                                     reuse_pass=hit and cached >= result["bench"]["prompt_tokens"] - 2048)
+                write_json(folder / "native-gdp-bench.json", result)
+                say(f"Native GDP SSD restore: {cached} cached tokens; SSD hit={hit}; "
+                    f"same warm tokens={result['ssd']['same_warm_tokens']}")
+                # Lightweight Responses/compaction smoke; no 450k fill.
+                result["compaction"] = compaction(http, args, case)
+                say(f"Native GDP compaction: reuse={result['compaction']['reuse_ratio']:.3f}, "
+                    f"completed={result['compaction']['completed']}")
+
     peaks, gtt_peaks, min_free = {}, {}, {}
-    for path in folder.glob("memory*.jsonl"):
+    memory_paths = [folder / "memory.jsonl"] if case.workload == "native-gdp" else folder.glob("memory*.jsonl")
+    for path in memory_paths:
         for line in path.read_text().splitlines():
             for dev, mem in json.loads(line)["gpus"].items():
                 peaks[dev] = max(peaks.get(dev, 0), mem["used"])
@@ -793,7 +844,7 @@ def compare_optimizations(results):
                 if e["status"] == "ok" and e["case"].get("opt_variant")}
     pairs = []
     for a, b in (("baseline", "fusion"), ("fusion", "lowbit"), ("baseline", "lowbit"),
-                 ("gdp-baseline", "gdp-candidate")):
+                 ("gdp-baseline", "gdp-candidate"), ("native-gdp-baseline", "native-gdp-candidate")):
         if a not in variants or b not in variants:
             continue
         x, y = variants[a], variants[b]
@@ -807,6 +858,8 @@ def compare_optimizations(results):
                 "token_counts": [len(bx[run + "_tokens"]), len(by[run + "_tokens"])],
                 "timings": [bx[run], by[run]],
                 "wall_s": [bx[run + "_wall_s"], by[run + "_wall_s"]],
+                "draft_counts": [bx[run].get("draft_n"), by[run].get("draft_n")],
+                "draft_accepted": [bx[run].get("draft_n_accepted"), by[run].get("draft_n_accepted")],
             }
         comparison["peak_driver_vram_bytes"] = [x["peak_driver_vram_bytes"], y["peak_driver_vram_bytes"]]
         comparison["peak_driver_gtt_bytes"] = [x["peak_driver_gtt_bytes"], y["peak_driver_gtt_bytes"]]
@@ -880,7 +933,7 @@ def int_list(text):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--phase", choices=("quick","matrix","compat","long","ssd","vision","profile","tune","accept","optimize","gdp","all"), default="quick")
+    p.add_argument("--phase", choices=("quick","matrix","compat","long","ssd","vision","profile","tune","accept","optimize","gdp","native-gdp","all"), default="quick")
     p.add_argument("--quant", action="append", choices=QUANTS)
     p.add_argument("--case", help="Run only labels containing this substring (use --dry-run to list)")
     p.add_argument("--placement", choices=("auto","resident","cache"), default="auto")
@@ -982,13 +1035,15 @@ def main():
         except ValueError:
             p.error("tune needs one unique --tune-reserve PCI=MiB per inference GPU (>=128 MiB)")
         args.tune_reserve = reserves
-    if args.phase in ("optimize", "gdp"):
+    if args.phase in ("optimize", "gdp", "native-gdp"):
         if args.kernel_ab or args.indexer_tiles is not None or args.indexer_backend_tiles is not None or args.sparse_min_kv is not None:
             p.error(f"{args.phase} uses the compiled automatic indexer/sparse policy")
         if args.placement == "resident" or not args.cache_mib:
             p.error(f"{args.phase} requires cache placement and a fixed --cache-mib")
         if args.trace or args.measure:
             p.error(f"{args.phase} measures the normal production path, without routing traces or instrumentation")
+    if args.phase == "native-gdp" and not 1 <= args.long_draft <= 3:
+        p.error("native-gdp requires MTP replay with 1..3 draft tokens")
     if args.phase == "accept":
         if (not args.accept_depths or args.accept_depths != sorted(set(args.accept_depths)) or
                 min(args.accept_depths) < 4096 or
@@ -1046,6 +1101,8 @@ def main():
             targets=("llama-server",)+(() if args.skip_tests else TESTS)
             if args.phase in ("optimize", "gdp") and not args.skip_tests:
                 targets += ("test-backend-ops",)
+            if args.phase == "native-gdp" and not args.skip_tests:
+                targets += ("test-nemochonk-gdp",)
             build_targets(ROOT,args.build_dir.resolve(),env,args.jobs,args.measure,targets,
                           extra=("-DLLAMA_BUILD_TOOLS=ON","-DLLAMA_BUILD_SERVER=ON","-DLLAMA_BUILD_TESTS=ON",
                                  "-DLLAMA_BUILD_UI=OFF","-DLLAMA_USE_PREBUILT_UI=OFF"),log=folder/"build.log")
@@ -1103,6 +1160,30 @@ def main():
                     save()
                     if missing:
                         raise RuntimeError(f"{name}: GDP dispatch missing: {missing}")
+            elif args.phase == "native-gdp":
+                # One device-default geometry per GPU; no repeat of the sweep.
+                test_env = dict(env, GGML_HIP_NEMO_GDP="1", GGML_CUDA_DISABLE_FUSION="0")
+                for key in ("GGML_HIP_NEMO_GDP_COLS", "GGML_HIP_NEMO_GDP_WARPS"):
+                    test_env.pop(key, None)
+                for device in dict.fromkeys(args.devices.split(",")):
+                    name = f"test-nemochonk-native-gdp-{device}"
+                    say(f"GPU regression: {name}")
+                    path = folder / f"{name}.log"
+                    with path.open("wb") as log:
+                        subprocess.run([str(binary.parent/"test-nemochonk-gdp"), "--backend", device, "--native"],
+                                       cwd=ROOT, env=test_env, stdout=log, stderr=subprocess.STDOUT,
+                                       timeout=120, check=True)
+                    log_text = path.read_text(errors="replace")
+                    rows = [json.loads(line[len("GDP_JSON "):]) for line in log_text.splitlines() if line.startswith("GDP_JSON ")]
+                    markers = [line for line in log_text.splitlines() if "Nemo HIP native GDP:" in line]
+                    passed = ([row["tokens"] for row in rows] == [1, 4, 128, 1024] and
+                              all(row["parity"] for row in rows) and
+                              all(any(f"({kind})" in line for line in markers)
+                                  for kind in ("replay", "replay + fused state", "replay + fused pending")))
+                    report["tests"][name] = {"passed":passed, "measurements":rows, "markers":markers}
+                    save()
+                    if not passed:
+                        raise RuntimeError(f"{name}: native GDP regression or dispatch missing")
             elif any(c.indexer_tile or c.indexer_backend_tile != 0 or c.sparse_min_kv != 0 for c in cases):
                 for device in dict.fromkeys(args.devices.split(",") + [args.draft_device]):
                     name = f"test-nemochonk-indexer-{device}"
@@ -1130,7 +1211,7 @@ def main():
                 save()
         report["comparisons"]=compare_cases(report["cases"])
         report["indexer_comparisons"]=compare_indexers(report["cases"])
-        if args.phase in ("optimize", "gdp"):
+        if args.phase in ("optimize", "gdp", "native-gdp"):
             report["optimization_comparisons"] = compare_optimizations(report["cases"])
         if args.phase == "tune":
             report["tune_ranked"] = sorted([
@@ -1147,6 +1228,22 @@ def main():
         if args.phase == "accept":
             report["complete"] = report["complete"] and all(
                 e.get("result", {}).get("progressive", {}).get("complete") for e in report["cases"])
+        if args.phase == "native-gdp":
+            candidate = next((e.get("result") for e in report["cases"]
+                              if e["case"].get("opt_variant") == "native-gdp-candidate" and e["status"] == "ok"), None)
+            if candidate:
+                comparisons = report.get("optimization_comparisons", [])
+                report["native_gdp_qualification"] = {
+                    "ssd_reuse": candidate["ssd"]["reuse_pass"],
+                    "ssd_token_parity": candidate["ssd"]["same_warm_tokens"],
+                    "compaction_reuse": candidate["compaction"]["reuse_pass"],
+                    "compaction_completed": candidate["compaction"]["completed"],
+                    "compaction_key_recovered": candidate["compaction"]["key_in_checkpoint"] and candidate["compaction"]["key_in_resumed"],
+                    "fused_cache_stores": all(candidate["native_gdp_fusions"].values()),
+                    "ab_token_parity": all(c[run]["same_greedy_tokens"] for c in comparisons for run in ("cold","warm")) if comparisons else None,
+                }
+                report["native_gdp_qualification"]["passed"] = all(report["native_gdp_qualification"].values())
+                report["complete"] = report["complete"] and report["native_gdp_qualification"]["passed"]
         if args.phase == "tune":
             # A larger ubatch can be rejected without losing the useful
             # results; distinguish the sweep from a mandatory regression.

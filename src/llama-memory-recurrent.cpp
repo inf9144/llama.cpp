@@ -5,13 +5,68 @@
 #include "llama-io.h"
 #include "llama-batch.h"
 #include "llama-model.h"
+#include "llama-nemochonk-gdp.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <stdexcept>
+
+// Choose the layout once per memory instance, before any allocation. The
+// native op has no CPU implementation; keep the square layout for all
+// configurations outside the model-free validated single-slot RDNA3 path.
+static bool use_native_nemo_gdp(const llama_model & model, bool offload, bool replay,
+        ggml_type type_s, uint32_t n_seq_max, uint32_t n_rs_seq,
+        const llama_memory_i::layer_filter_cb & filter) {
+    const auto & hp = model.hparams;
+    const char * enabled = std::getenv("LLAMA_NEMO_NATIVE_GDP");
+    if ((enabled && std::strcmp(enabled, "0") == 0) || model.arch != LLM_ARCH_NEMOCHONK ||
+            !offload || !replay || type_s != GGML_TYPE_F32 ||
+            n_seq_max != 1 || n_rs_seq > 3 || (model.split_mode() != LLAMA_SPLIT_MODE_NONE && model.split_mode() != LLAMA_SPLIT_MODE_LAYER) ||
+            hp.ssm_d_state != 128 || hp.ssm_householder_count != 3 || hp.ssm_n_group == 0 ||
+            hp.ssm_d_inner != 64*hp.ssm_n_group || hp.ssm_dt_rank != hp.ssm_n_group) {
+        return false;
+    }
+
+    // Probe the actual private operation on every participating layer device,
+    // with no data or device allocation. A missing backend implementation
+    // must not change the cache layout. MTP-only memory has no GDP layers.
+    ggml_context_ptr ctx(ggml_init({16*ggml_tensor_overhead(), nullptr, true}));
+    if (!ctx) {
+        return false;
+    }
+    const int64_t H = hp.ssm_n_group;
+    const int64_t P = 3*((int64_t)n_rs_seq + 1);
+    const auto make = [&](int64_t a, int64_t b, int64_t c) {
+        return ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, a, b, c);
+    };
+    auto * q = make(128, H, 1);
+    auto * k = make(128, H, 3);
+    auto * v = make(64, H, 3);
+    auto * g = make(1, H, 1);
+    auto * b = make(1, H, 3);
+    auto * state = make(128, 64, H);
+    auto * pk = make(128, H, P);
+    auto * pv = make(64, H, P);
+    auto * pgb = make(1, H, P+P/3);
+    auto * nr = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
+    auto * probe = llama_nemochonk_gdp_native(ctx.get(), q, k, v, g, b, state, pk, pv, pgb, nr, false);
+    bool found = false;
+    for (uint32_t il = 0; il < hp.n_layer(); ++il) {
+        if (filter && !filter(il)) {
+            continue;
+        }
+        auto * dev = model.dev_layer(il);
+        if (!dev || !ggml_backend_dev_supports_op(dev, probe)) {
+            return false;
+        }
+        found = true;
+    }
+    return found;
+}
 
 //
 // llama_memory_recurrent
@@ -37,6 +92,10 @@ llama_memory_recurrent::llama_memory_recurrent(
     this->n_rs_seq  = n_rs_seq;
     this->rs_replay = rs_replay && n_rs_seq > 0;
     full_batch_rollback = llm_arch_supports_rs_full_rollback(model.arch);
+    const bool native_gdp = use_native_nemo_gdp(model, offload, this->rs_replay, type_s, n_seq_max, n_rs_seq, filter);
+    if (native_gdp) {
+        LLAMA_LOG_INFO("%s: NemoChonk native GDP state layout 128x64, compact pending V/gates\n", __func__);
+    }
     rs_idx.assign(n_seq_max, 0);
 
     cells.clear();
@@ -115,7 +174,7 @@ llama_memory_recurrent::llama_memory_recurrent(
 
         const uint32_t n_rows = mem_size * (this->rs_replay ? 1 : 1 + n_rs_seq);
         ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, n_embd_r, n_rows);
-        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
+        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, native_gdp ? hparams.ssm_d_state*hparams.ssm_d_inner : hparams.n_embd_s(), n_rows);
         ggml_format_name(r, "cache_r_l%d", i);
         ggml_format_name(s, "cache_s_l%d", i);
         r_l[i] = r;
@@ -127,13 +186,13 @@ llama_memory_recurrent::llama_memory_recurrent(
             const bool    kda  = hparams.n_embd_head_kda != 0;
             const int64_t n_k  = kda ? (int64_t) hparams.n_embd_head_kda*hparams.n_head() : (int64_t) hparams.ssm_d_state*hparams.ssm_n_group;
             int64_t       n_v  = kda ? n_k : (int64_t) hparams.ssm_d_inner;
-            if (!kda && n_steps > 1) {
+            if (!native_gdp && !kda && n_steps > 1) {
                 n_v = (int64_t) hparams.ssm_d_state*hparams.ssm_n_group;
             }
             const int64_t n_gb = kda ? n_k : (int64_t) hparams.ssm_dt_rank;
             ggml_tensor * spk  = ggml_new_tensor_2d(ctx, type_s, n_k*n_pend_gdn, mem_size);
             ggml_tensor * spv  = ggml_new_tensor_2d(ctx, type_s, n_v*n_pend_gdn, mem_size);
-            ggml_tensor * spgb = ggml_new_tensor_2d(ctx, type_s, n_gb*2*n_pend_gdn, mem_size);
+            ggml_tensor * spgb = ggml_new_tensor_2d(ctx, type_s, n_gb*(n_pend_gdn + (native_gdp ? n_pend : n_pend_gdn)), mem_size);
             ggml_format_name(spk,  "cache_spk_l%d",  i);
             ggml_format_name(spv,  "cache_spv_l%d",  i);
             ggml_format_name(spgb, "cache_spgb_l%d", i);
@@ -1043,7 +1102,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             io.write(&s_type_i, sizeof(s_type_i));
 
             // Write row size of S tensor
-            const uint64_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+            const uint64_t s_size_row = s_l[il]->nb[1];
             io.write(&s_size_row, sizeof(s_size_row));
 
             // Write each logical cell row range. With pending recurrent rollback,
@@ -1061,7 +1120,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             // skip null layers (read_data will handle this by checking "r_l" and "s_l" for null)
             if (s_l[il] == nullptr) continue;
 
-            const uint32_t n_embd_s = hparams.n_embd_s();
+            const uint32_t n_embd_s = s_l[il]->ne[0];
 
             // Write S tensor type
             const int32_t s_type_i = (int32_t)s_l[il]->type;
@@ -1302,7 +1361,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
             // Read row size of value
             uint64_t s_size_row_ref;
             io.read(&s_size_row_ref, sizeof(s_size_row_ref));
-            const size_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+            const size_t s_size_row = s_l[il]->nb[1];
             if (s_size_row != s_size_row_ref) {
                 LLAMA_LOG_ERROR("%s: mismatched s row size (%zu != %zu, layer %d)\n", __func__, s_size_row, (size_t) s_size_row_ref, il);
                 return io.fail_invalid_data();
@@ -1319,7 +1378,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
             // skip null layers
             if (s_l[il] == nullptr) continue;
 
-            const uint32_t n_embd_s = hparams.n_embd_s();
+            const uint32_t n_embd_s = s_l[il]->ne[0];
 
             // Read type of value
             int32_t s_type_i_ref;
@@ -1403,7 +1462,7 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
         }
 
         if (s_l[il] != nullptr) {
-            const size_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+            const size_t s_size_row = s_l[il]->nb[1];
             ggml_backend_tensor_memset(s_l[il], 0, cell_head * s_size_row, cell_count * s_size_row);
         }
 

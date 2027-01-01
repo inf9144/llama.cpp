@@ -2078,6 +2078,20 @@ private:
                     }
                 }
 
+                // Native and padded GDP serialize different recurrent rows.
+                // Keep the existing v2 directories of other architectures;
+                // for Nemo bind both target and optional draft to the real
+                // state layout, including the rollback/pending dimensions.
+                const auto is_nemochonk = [](const llama_model * model) {
+                    char arch[64] = {};
+                    return model && llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0 &&
+                           std::string(arch) == "nemochonk";
+                };
+                if (is_nemochonk(model_tgt) || is_nemochonk(model_dft)) {
+                    fp.state_layout_tgt = llama_state_seq_compat_id(ctx_tgt);
+                    fp.state_layout_dft = ctx_dft ? llama_state_seq_compat_id(ctx_dft) : 0;
+                }
+
                 const size_t ssd_limit = params_base.cache_ssd_size_mib > 0 ?
                     1024ull*1024ull*static_cast<size_t>(params_base.cache_ssd_size_mib) : 0;
                 prompt_cache_ssd = std::make_unique<server_prompt_cache_ssd>(params_base.cache_ssd_dir, ssd_limit, params_base.cache_ssd_streaming);

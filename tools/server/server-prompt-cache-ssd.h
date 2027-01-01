@@ -64,6 +64,12 @@ struct server_prompt_cache_ssd_fingerprint {
     // with a different adapter set is not offered as a candidate
     uint64_t lora_hash = 0;
 
+    // Optional v3 extension. NemoChonk has two incompatible recurrent-state
+    // representations for the same GGUF. Use the actual serialized layout ID,
+    // not the environment flag or the GPU name. Zero retains the v2 namespace.
+    uint64_t state_layout_tgt = 0;
+    uint64_t state_layout_dft = 0;
+
     bool operator==(const server_prompt_cache_ssd_fingerprint & o) const {
         return n_layer == o.n_layer && n_embd == o.n_embd && n_head == o.n_head &&
                n_head_kv == o.n_head_kv && n_ctx_train == o.n_ctx_train && n_swa == o.n_swa &&
@@ -83,7 +89,8 @@ struct server_prompt_cache_ssd_fingerprint {
                swa_full == o.swa_full &&
                yarn_ext_factor == o.yarn_ext_factor && yarn_attn_factor == o.yarn_attn_factor &&
                yarn_beta_fast == o.yarn_beta_fast && yarn_beta_slow == o.yarn_beta_slow &&
-               yarn_orig_ctx == o.yarn_orig_ctx && lora_hash == o.lora_hash;
+               yarn_orig_ctx == o.yarn_orig_ctx && lora_hash == o.lora_hash &&
+               state_layout_tgt == o.state_layout_tgt && state_layout_dft == o.state_layout_dft;
     }
     bool operator!=(const server_prompt_cache_ssd_fingerprint & o) const { return !(*this == o); }
 };

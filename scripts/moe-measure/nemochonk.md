@@ -609,8 +609,48 @@ values are identical, and packing happens outside timing. Besides the
 four timed token widths, the four-token case checks replay at 0, 3 and
 12 steps, keeping and committing state, and explicitly unfused stores.
 The handoff requires both fused and unfused native dispatch evidence.
-This experiment does not change model graphs, real recurrent-cache
-allocation, snapshot serialization or the server default. A GPU win and
-numerical parity must precede production integration; then the true
-state-layout change would require new SSD snapshots and a model-level
-parity and performance test.
+The model-free experiment does not need a model or the server; model-level
+parity and performance are checked separately.
+
+### Native GDP model integration and qualification
+
+The native rectangular operation is now selected by default at recurrent
+cache allocation, when the NemoChonk layout matches the validated
+128x64/three-step shape, F32 recurrent state, single-slot MTP replay
+(up to three draft tokens), and every recurrent layer device supports
+the native RDNA3 operation. Layer/no split is supported; CPU, unsupported
+GPU backends, non-replay and multi-slot runs retain the square GDN layout.
+The graph consumes true queries, values and gates, packs the strided
+value view without zero padding and preserves replay and fused stores.
+The default launch is two columns per wave, with two waves per CTA on
+Navi31 and four on Navi32. The compact recurrent state uses half the
+state bytes, and reduces pending V and gate storage. The attention KV,
+MoE cache, and draft weights are not reformatted.
+
+Old NemoChonk SSD files remain on disk but are excluded using the actual
+target and draft state-layout compatibility IDs. Padded and native
+layouts have distinct v3 fingerprints, even for the same GGUF. The
+existing v2 namespaces and file format of other architectures are
+unchanged. No global cache deletion is required. The diagnostic
+`LLAMA_NEMO_NATIVE_GDP=0` forces the reference layout.
+
+Stop the running server and run this one short model crossover, with the
+same context reservation, MoE budget and MTP3 for both cases:
+
+```bash
+python scripts/moe-measure/nemochonk_ab.py \
+  --phase native-gdp --quant IQ3_XXS --placement cache \
+  --short-context 500000 --prompt-tokens 32768 --completion 512 \
+  --tensor-split 58,42 --cpu-moe-layers 24 --cache-mib 14304,0 \
+  --batch 1024 --ubatch 1024 --draft-ubatch 128 --long-draft 3 \
+  --rocm /opt/rocm --build-dir build-rocm-nemochonk-system --jobs 28 --offline
+```
+
+This checks one default geometry per GPU first, then two 32k model
+workloads (reference and actual auto-selected native), cold/warm PP/TG,
+greedy token parity, MTP acceptance, fusion markers and memory peaks.
+The native case additionally displaces its slot to SSD and restarts the
+server, checks a real SSD hit and near-complete prompt reuse, and runs a
+short Responses compaction and resumed key recovery. No 450k fill is
+necessary for this first qualification. The new production path must
+still pass this real-model qualification on the user's hardware.

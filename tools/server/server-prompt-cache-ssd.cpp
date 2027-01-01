@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -20,6 +21,27 @@ constexpr uint32_t SSD_MAGIC   = 0x5343504c;  // "LPCS"
 // not covered by the fingerprint, so snapshots written by the previous build are
 // invalidated instead of being silently reinterpreted
 constexpr uint32_t SSD_VERSION = 2;
+constexpr uint32_t SSD_VERSION_LAYOUT = 3;
+// v2 remains byte-for-byte unchanged. v3 appends two layout IDs to its
+// fingerprint; its header version prevents old binaries from reading it.
+constexpr size_t SSD_FP_V2_SIZE = offsetof(server_prompt_cache_ssd_fingerprint, state_layout_tgt);
+
+static bool has_layout(const server_prompt_cache_ssd_fingerprint & fp) {
+    return fp.state_layout_tgt != 0 || fp.state_layout_dft != 0;
+}
+
+static size_t fingerprint_size(uint32_t version) {
+    return version == SSD_VERSION_LAYOUT ? sizeof(server_prompt_cache_ssd_fingerprint) : SSD_FP_V2_SIZE;
+}
+
+template<class Read>
+static bool read_fingerprint(Read && read, uint32_t version, server_prompt_cache_ssd_fingerprint & fp) {
+    fp = {};
+    if (!read(&fp, fingerprint_size(version))) {
+        return false;
+    }
+    return version != SSD_VERSION_LAYOUT || has_layout(fp);
+}
 constexpr const char * SSD_EXT = ".lsc";
 constexpr const char * SSD_TMP_EXT = ".lsc.tmp";
 constexpr size_t SSD_IO_BUFFER_SIZE = 64*1024*1024;
@@ -222,6 +244,10 @@ uint64_t server_prompt_cache_ssd::fp_hash() const {
     mix(&fp.yarn_beta_slow,  sizeof(fp.yarn_beta_slow));
     mix(&fp.yarn_orig_ctx,   sizeof(fp.yarn_orig_ctx));
     mix(&fp.lora_hash,       sizeof(fp.lora_hash));
+    if (has_layout(fp)) {
+        mix(&fp.state_layout_tgt, sizeof(fp.state_layout_tgt));
+        mix(&fp.state_layout_dft, sizeof(fp.state_layout_dft));
+    }
     return hash;
 }
 
@@ -297,6 +323,8 @@ bool server_prompt_cache_ssd::init(const server_prompt_cache_ssd_fingerprint & f
 
 bool server_prompt_cache_ssd::save_file(const std::string & path, const server_prompt & prompt, size_t main_size, size_t drft_size, const state_writer & write_state, int64_t last_access_ms, size_t & file_size) const {
     const std::vector<char> packed = prompt.tokens.serialize();
+    const uint32_t version = has_layout(fp) ? SSD_VERSION_LAYOUT : SSD_VERSION;
+    const size_t fp_size = fingerprint_size(version);
 
     if (limit_size > 0) {
         size_t remaining = limit_size;
@@ -309,7 +337,7 @@ bool server_prompt_cache_ssd::save_file(const std::string & path, const server_p
         };
 
         // Include all format metadata. Subtract each blob size to avoid overflow.
-        const size_t header_size = sizeof(SSD_MAGIC) + sizeof(SSD_VERSION) + sizeof(last_access_ms) + sizeof(fp)
+        const size_t header_size = sizeof(SSD_MAGIC) + sizeof(SSD_VERSION) + sizeof(last_access_ms) + fp_size
                                  + sizeof(uint8_t) + 2*sizeof(uint32_t) + 3*sizeof(uint64_t);
         bool fits_limit = fits(header_size) && fits(packed.size()) && fits(main_size) && fits(drft_size);
         for (const auto & ckpt : prompt.checkpoints) {
@@ -337,11 +365,10 @@ bool server_prompt_cache_ssd::save_file(const std::string & path, const server_p
     };
 
     const uint32_t magic   = SSD_MAGIC;
-    const uint32_t version = SSD_VERSION;
     bool ok = write(&magic, sizeof(magic))
            && write(&version, sizeof(version))
            && write(&last_access_ms, sizeof(last_access_ms))
-           && write(&fp, sizeof(fp));
+           && write(&fp, fp_size);
 
     if (ok) {
         const uint8_t has_mtmd = prompt.tokens.has_mtmd ? 1 : 0;
@@ -439,7 +466,7 @@ bool server_prompt_cache_ssd::read_header(const std::string & path, entry & e, s
     if (!read(&magic, sizeof(magic)) || magic != SSD_MAGIC) {
         return false;
     }
-    if (!read(&version, sizeof(version)) || version != SSD_VERSION) {
+    if (!read(&version, sizeof(version)) || (version != SSD_VERSION && version != SSD_VERSION_LAYOUT)) {
         return false;
     }
 
@@ -449,7 +476,7 @@ bool server_prompt_cache_ssd::read_header(const std::string & path, entry & e, s
     }
 
     server_prompt_cache_ssd_fingerprint fp_file;
-    if (!read(&fp_file, sizeof(fp_file))) {
+    if (!read_fingerprint(read, version, fp_file)) {
         return false;
     }
 
@@ -537,7 +564,7 @@ bool server_prompt_cache_ssd::read_state(const entry & e, server_prompt & prompt
     if (!read(&magic, sizeof(magic)) || magic != SSD_MAGIC) {
         return false;
     }
-    if (!read(&version, sizeof(version)) || version != SSD_VERSION) {
+    if (!read(&version, sizeof(version)) || (version != SSD_VERSION && version != SSD_VERSION_LAYOUT)) {
         return false;
     }
 
@@ -547,7 +574,7 @@ bool server_prompt_cache_ssd::read_state(const entry & e, server_prompt & prompt
     }
 
     server_prompt_cache_ssd_fingerprint fp_file;
-    if (!read(&fp_file, sizeof(fp_file)) || fp_file != fp) {
+    if (!read_fingerprint(read, version, fp_file) || fp_file != fp) {
         return false;
     }
 
