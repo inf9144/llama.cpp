@@ -490,11 +490,19 @@ length (3 by default). No long context-fill or profiler.
    disabled). The HC dependency order in the graph is shared by all cases.
 2. `fusion`: default RDNA3 fused softcap+ReLU² and three-stream residual
    write, with the original low-bit matrix dispatch.
-3. `lowbit`: same fusions plus experimental BF16 WMMA prefill GEMM for
-   IQ3_XXS/IQ2_S, including routed/streamed experts. Quantized weights
+3. `lowbit`: the production RDNA3 policy, including BF16 WMMA prefill GEMM
+   for IQ3_XXS/IQ2_S (dense, routed and streamed experts). Quantized weights
    remain unchanged; BF16 rounding of activations and decoded weights
-   means numerical parity, not necessarily bitwise equality. The candidate
-   is not enabled by default until the hardware results justify it.
+   means numerical parity, not necessarily bitwise equality. The default
+   retains the existing shape/device/batch constraints and fallback paths.
+
+Validation on RX 7900 XTX + RX 7800 XT: both devices passed all 16 targeted
+CPU-reference tests. With 128k prompt and 2048 greedy output tokens, the
+combined optimized paths produced identical token IDs (cold and warm),
+prefill improved from 1263 to 1335 t/s, and cold/warm decode from 107.5/108.1
+to 110.2/111.7 t/s. MTP acceptance was 68.00% vs 68.27%. Live Codex tool
+calling was also checked by the operator. These measurements establish
+the crossover on NemoChonk; other models/shapes have not been profiled.
 
 The harness first executes targeted CPU-reference parity tests on both
 ROCm devices, then measures one cold and one cached repeat per case.
@@ -512,7 +520,8 @@ python scripts/moe-measure/nemochonk_ab.py \
   --rocm /opt/rocm --build-dir build-rocm-nemochonk-system --jobs 28 --offline
 ```
 
-The two environment variables are diagnostic controls for the crossover;
-there is no new required production setting. Existing MMVQ small-batch
-decode behavior is unchanged by the MMB candidate. Run a real Codex
-tool-calling regression and profile only the selected candidate if needed.
+The two environment variables are diagnostic controls for the crossover:
+`GGML_HIP_NEMO_FUSIONS=0` or `GGML_HIP_MMB_LOWBIT=0` restores the respective
+previous path. Neither is required in production. Existing MMVQ small-batch
+decode behavior is unchanged. For testing another architecture, the opt-out
+allows a controlled comparison with the previous dispatch policy.

@@ -902,8 +902,10 @@ __global__ void mmb_build_desc2(const int32_t * __restrict__ bounds, uint32_t * 
 
 static bool mmb_lowbit_enabled() {
     static const bool enabled = [] {
+        // The RDNA3 dispatcher still enforces the supported shapes, types and
+        // prefill crossover. Keep an opt-out for differential testing.
         const char * env = getenv("GGML_HIP_MMB_LOWBIT");
-        return env != nullptr && atoi(env) != 0;
+        return env == nullptr || atoi(env) != 0;
     }();
     return enabled;
 }
