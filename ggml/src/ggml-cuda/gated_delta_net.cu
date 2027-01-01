@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <atomic>
+#include <type_traits>
 
 constexpr int gdn_cols_per_warp = 4;
 
@@ -355,7 +356,27 @@ gated_delta_net_cuda(const T *     q,
     }
 }
 
-template <typename T, bool KDA, bool keep_rs_t, bool replay = false, bool gdp = false>
+// Diagnostic launch geometry for the opt-in GDP kernel; normal GDN is unaffected.
+// Defaults retain the first validated GDP implementation.
+struct gdp_launch_config {
+    int cols;
+    int warps;
+};
+
+static const gdp_launch_config & get_gdp_launch_config() {
+    static const gdp_launch_config config = [] {
+        const char * cols_env = getenv("GGML_HIP_NEMO_GDP_COLS");
+        const char * warps_env = getenv("GGML_HIP_NEMO_GDP_WARPS");
+        const int cols = cols_env ? atoi(cols_env) : gdn_cols_per_warp;
+        const int warps = warps_env ? atoi(warps_env) : 0;
+        GGML_ASSERT(cols == 1 || cols == 2 || cols == 4);
+        GGML_ASSERT(warps == 0 || warps == 1 || warps == 2 || warps == 4);
+        return gdp_launch_config{cols, warps};
+    }();
+    return config;
+}
+
+template <typename T, bool KDA, bool keep_rs_t, bool replay = false, bool gdp = false, int gdp_cpw = gdn_cols_per_warp>
 static void launch_gated_delta_net(
         const T *     q_d, const T *     k_d, const T *     v_d,
         const float * g_d, const float * b_d, const float * s_d,
@@ -371,11 +392,16 @@ static void launch_gated_delta_net(
     // four columns per warp (see the kernel); shrink the CTA when the wider CTA would leave
     // SMs without a CTA, so small head counts keep the device filled
     const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
-    const int cols_per_warp = gdn_cols_per_warp;
+    constexpr int cols_per_warp = gdp ? gdp_cpw : gdn_cols_per_warp;
     const int64_t active_cols = gdp ? 64 : S_v;
     int num_warps = 4;
     while (num_warps > 1 && H*n_seqs*(active_cols / (cols_per_warp * num_warps)) < nsm) {
         num_warps /= 2;
+    }
+    if constexpr (gdp) {
+        if (const int requested = get_gdp_launch_config().warps) {
+            num_warps = requested;
+        }
     }
     // one CTA covers cols_per_warp*num_warps columns (see the kernel)
     dim3      grid_dims(H, n_seqs, (active_cols + cols_per_warp * num_warps - 1) / (cols_per_warp * num_warps));
@@ -387,7 +413,7 @@ static void launch_gated_delta_net(
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
     if constexpr (gdp) {
         GGML_ASSERT(S_v == 128 && !prologue && !KDA && n_tokens % 3 == 0);
-        ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, keep_rs_t, replay, gdn_cols_per_warp, false, true>, launch_params,
+        ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, keep_rs_t, replay, gdp_cpw, false, true>, launch_params,
             q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
             n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
             sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
@@ -654,23 +680,33 @@ static void ggml_cuda_op_gated_delta_net_t(
                 ggml_get_op_params_i32(dst, 4) == 64 && ggml_get_op_params_i32(dst, 5) == 3 &&
                 GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[ctx.device].cc) &&
                 ggml_cuda_info().devices[ctx.device].warp_size == 32) {
+            const auto & config = get_gdp_launch_config();
             static std::atomic<unsigned> seen{0};
             const unsigned bit = src_pend ? (cache ? (rep.st[0] ? 4u : 2u) : 1u) : 8u;
             if (!(seen.load(std::memory_order_relaxed) & bit) &&
                     !(seen.fetch_or(bit, std::memory_order_relaxed) & bit)) {
-                GGML_LOG_INFO("Nemo HIP GDP: 64/128 columns, three steps (%s)\n",
-                    src_pend ? (cache ? (rep.st[0] ? "replay + fused pending" : "replay + fused state") : "replay") : "no replay");
+                GGML_LOG_INFO("Nemo HIP GDP: 64/128 columns, three steps (%s), cols=%d warps=%d (0=auto)\n",
+                    src_pend ? (cache ? (rep.st[0] ? "replay + fused pending" : "replay + fused state") : "replay") : "no replay",
+                    config.cols, config.warps);
             }
-#define GDP_LAUNCH(KEEP, REPLAY) \
-            launch_gated_delta_net<T, false, KEEP, REPLAY, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \
+#define GDP_LAUNCH(COLS, KEEP, REPLAY) \
+            launch_gated_delta_net<T, false, KEEP, REPLAY, true, COLS>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
                 sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, rep, stream)
-            if (src_pend) {
-                GDP_LAUNCH(false, true);
-            } else if (keep_rs) {
-                GDP_LAUNCH(true, false);
-            } else {
-                GDP_LAUNCH(false, false);
+            const auto launch = [&](auto cols_tag) {
+                constexpr int cols = decltype(cols_tag)::value;
+                if (src_pend) {
+                    GDP_LAUNCH(cols, false, true);
+                } else if (keep_rs) {
+                    GDP_LAUNCH(cols, true, false);
+                } else {
+                    GDP_LAUNCH(cols, false, false);
+                }
+            };
+            switch (config.cols) {
+                case 1: launch(std::integral_constant<int, 1>{}); break;
+                case 2: launch(std::integral_constant<int, 2>{}); break;
+                default: launch(std::integral_constant<int, 4>{}); break;
             }
 #undef GDP_LAUNCH
             return;

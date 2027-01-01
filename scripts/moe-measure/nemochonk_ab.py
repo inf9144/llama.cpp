@@ -152,7 +152,8 @@ def kernel_env(case):
     if case.workload == "gdp":
         # Isolate GDP; the already validated production optimizations stay on.
         values.update(GGML_HIP_NEMO_FUSIONS=1, GGML_HIP_MMB_LOWBIT=1,
-                      GGML_HIP_NEMO_GDP=int(case.opt_variant == "gdp-candidate"))
+                      GGML_HIP_NEMO_GDP=int(case.opt_variant == "gdp-candidate"),
+                      GGML_HIP_NEMO_GDP_COLS=4, GGML_HIP_NEMO_GDP_WARPS=0)
     elif case.opt_variant:
         values.update(GGML_HIP_NEMO_FUSIONS=int(case.opt_variant != "baseline"),
                       GGML_HIP_MMB_LOWBIT=int(case.opt_variant == "lowbit"),
@@ -257,7 +258,8 @@ def server(command, env, folder, args, suffix=""):
                                    "GGML_ROCM_MALLOC_STAGE_POOL_MIB", "LLAMA_MOE_CACHE_TRACE", "LLAMA_NEMO_INDEXER_TILE", "LLAMA_NEMO_INDEXER_BACKEND_TILE", "LLAMA_NEMO_SPARSE_MIN_KV",
                                    "LLAMA_MOE_CACHE_IN_GRAPH", "HSA_ENABLE_SDMA", "HSA_ENABLE_PEER_SDMA",
                                    "GGML_CUDA_DISABLE_GRAPHS", "GGML_CUDA_DISABLE_FUSION",
-                                   "GGML_HIP_NEMO_FUSIONS", "GGML_HIP_MMB_LOWBIT", "GGML_HIP_NEMO_GDP") if key in env}})
+                                   "GGML_HIP_NEMO_FUSIONS", "GGML_HIP_MMB_LOWBIT", "GGML_HIP_NEMO_GDP",
+                                   "GGML_HIP_NEMO_GDP_COLS", "GGML_HIP_NEMO_GDP_WARPS") if key in env}})
     stop = threading.Event()
     tune_limits = args.tune_reserve if args.phase == "tune" else {}
     initial = memory_sample()
@@ -1083,7 +1085,8 @@ def main():
                         # Keep the real-model benchmark; the handoff will show which matcher/dispatcher did not fire.
                         say(f"GPU regression: missing dispatch markers: {missing}")
             elif args.phase == "gdp":
-                test_env = dict(env, GGML_HIP_NEMO_FUSIONS="1", GGML_HIP_MMB_LOWBIT="1", GGML_HIP_NEMO_GDP="1")
+                test_env = dict(env, GGML_HIP_NEMO_FUSIONS="1", GGML_HIP_MMB_LOWBIT="1", GGML_HIP_NEMO_GDP="1",
+                                GGML_HIP_NEMO_GDP_COLS="4", GGML_HIP_NEMO_GDP_WARPS="0")
                 for device in dict.fromkeys(args.devices.split(",") + [args.draft_device]):
                     name = f"test-nemochonk-gdp-{device}"
                     say(f"GPU regression: {name}")

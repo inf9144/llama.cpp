@@ -560,3 +560,30 @@ python scripts/moe-measure/nemochonk_ab.py \
   --batch 1024 --ubatch 1024 --draft-ubatch 128 --long-draft 3 \
   --rocm /opt/rocm --build-dir build-rocm-nemochonk-system --jobs 28 --offline
 ```
+
+### Model-free GDP launch geometry crossover
+
+The initial real-model GDP candidate passed all seven tests on each GPU
+and returned identical 512 greedy tokens; 32k prefill was 1.55% slower,
+cold decode 0.82% faster and warm decode 0.36% faster. Do not enable it
+by default based on this single pair. To isolate GPU occupancy and lane
+mapping, stop the model server and run:
+
+```bash
+python scripts/moe-measure/nemochonk_gdp_ab.py \
+  --rocm /opt/rocm --build-dir build-rocm-nemochonk-system --jobs 28
+```
+
+This builds only the standalone GGML benchmark (no server rebuild or GGUF),
+and tests six launch geometries on each GPU. Every point compares the
+original full-width kernel with the candidate in the same process, using
+the real 24 heads, 1/4/128/1024 model tokens (3/12/384/3072 recurrent
+steps), replay and the fused state/pending stores. It warms both graphs,
+checks attention, state, pending data and padding, then alternates five
+timing pairs. The timings are synchronized GPU graph calls, not isolated
+hardware timer samples. The raw sample vectors, dispatch markers and
+parity evidence go into the handoff. The diagnostic controls
+`GGML_HIP_NEMO_GDP_COLS` (1/2/4) and `GGML_HIP_NEMO_GDP_WARPS` (0=auto,
+1/2/4) affect only the opt-in GDP path. The default production dispatch is
+unchanged. A new lane-reduction order may round differently; numerical
+parity here is not a substitute for subsequent real-model greedy parity.
