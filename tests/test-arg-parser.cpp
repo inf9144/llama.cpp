@@ -287,6 +287,24 @@ static void test(void) {
         return res;
     };
 
+    // HTTP payload budgets are independent of context size and must remain
+    // finite and representable on the host.
+    {
+        common_params http;
+        assert(http.http_max_body_size_mib == 512);
+        for (const auto & [arg, expected] : std::vector<std::pair<std::string, int>>{
+                {"1", 1}, {"512", 512}, {"1024", 1024}}) {
+            std::vector<std::string> argv = {"binary_name", "-m", "model_file.gguf", "--http-max-body-size", arg};
+            assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), http, LLAMA_EXAMPLE_SERVER));
+            assert(http.http_max_body_size_mib == expected);
+        }
+        for (const char * arg : {"0", "-1", "512MiB", "999999999999999999999"}) {
+            std::vector<std::string> argv = {"binary_name", "-m", "model_file.gguf", "--http-max-body-size", arg};
+            assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), http, LLAMA_EXAMPLE_SERVER));
+        }
+    }
+
+
     std::vector<std::string> argv;
 
     {

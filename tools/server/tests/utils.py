@@ -131,6 +131,7 @@ class ServerProcess:
     spec_synth_len: float | None = None
     spec_synth_rates: List[float] | None = None
     no_ui: bool | None = None
+    http_max_body_size: int | None = None
     jinja: bool | None = None
     reasoning_format: Literal['deepseek', 'none', 'nothink'] | None = None
     reasoning: Literal['on', 'off', 'auto'] | None = None
@@ -220,6 +221,8 @@ class ServerProcess:
             self.seed,
         ]
         server_args.extend(["--host", self.server_host])
+        if self.http_max_body_size is not None:
+            server_args.extend(["--http-max-body-size", self.http_max_body_size])
         if self.offline:
             server_args.append("--offline")
         if self.model_file:

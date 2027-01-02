@@ -344,6 +344,7 @@ static const std::map<std::string, router_option> ROUTER_OPTIONS = {
     {"LLAMA_ARG_API_PREFIX",                      same_option<&common_params::api_prefix>},
     {"LLAMA_ARG_THREADS_HTTP",                    same_option<&common_params::n_threads_http>},
     {"LLAMA_ARG_TIMEOUT",                         same_option<&common_params::timeout_read>},
+    {"LLAMA_ARG_HTTP_MAX_BODY_SIZE",              same_option<&common_params::http_max_body_size_mib>},
     {"LLAMA_ARG_AGENT",                           same_option<&common_params::server_tools, &common_params::ui_mcp_proxy>},
     {"LLAMA_ARG_TOOLS",                           same_option<&common_params::server_tools>},
     {"LLAMA_ARG_TOOLS_RUNTIME",                   same_option<&common_params::server_tools_runtime>},

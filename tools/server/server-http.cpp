@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -264,6 +265,17 @@ bool server_http_context::init_listener(const common_params & params) {
     srv.reset(new httplib::Server());
 #endif
 
+    // Codex can send substantial image data inline in a Responses request.
+    // Keep a finite body limit (also enforced after decompression by httplib)
+    // rather than removing the transport-level memory guard.
+    const int32_t max_body_mib = params.http_max_body_size_mib;
+    constexpr size_t mib = 1024 * 1024;
+    if (max_body_mib <= 0 || (size_t) max_body_mib > std::numeric_limits<size_t>::max() / mib) {
+        SRV_ERR("%s", "invalid HTTP maximum body size\n");
+        return false;
+    }
+    srv->set_payload_max_length((size_t) max_body_mib * mib);
+
     srv->set_default_headers({{"Server", "llama.cpp"}});
     // srv->set_logger(log_server_request); // TODO @ngxson : this is too spamy, no very useful; improve it in the future
     srv->set_exception_handler([](const httplib::Request &, httplib::Response & res, const std::exception_ptr & ep) {
@@ -283,7 +295,7 @@ bool server_http_context::init_listener(const common_params & params) {
         SRV_ERR("got exception: %s\n", message.c_str());
     });
 
-    srv->set_error_handler([](const httplib::Request &, httplib::Response & res) {
+    srv->set_error_handler([max_body_mib](const httplib::Request &, httplib::Response & res) {
         if (res.status == 404) {
             res.set_content(
                 safe_json_to_str(json {
@@ -291,6 +303,24 @@ bool server_http_context::init_listener(const common_params & params) {
                         {"message", "File Not Found"},
                         {"type", "not_found_error"},
                         {"code", 404}
+                    }}
+                }),
+                "application/json; charset=utf-8"
+            );
+        } else if (res.status == httplib::StatusCode::PayloadTooLarge_413 && res.body.empty()) {
+            // HTTP-layer rejections never reach res->error(). Supply the
+            // usual JSON error shape so OpenAI-compatible clients can explain
+            // the limit instead of reporting only "Unknown error".
+            const std::string message = string_format(
+                "HTTP request body exceeds the %d MiB limit (including decompressed data). "
+                "Reduce the request size or increase --http-max-body-size.", max_body_mib);
+            SRV_WRN("%s\n", message.c_str());
+            res.set_content(
+                safe_json_to_str(json {
+                    {"error", {
+                        {"message", message},
+                        {"type", "invalid_request_error"},
+                        {"code", 413}
                     }}
                 }),
                 "application/json; charset=utf-8"

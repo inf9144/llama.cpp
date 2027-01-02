@@ -3851,6 +3851,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TIMEOUT"));
     add_opt(common_arg(
+        {"--http-max-body-size"}, "MiB",
+        string_format("maximum HTTP request body size in MiB, including decompressed data (default: %d)", params.http_max_body_size_mib),
+        [](common_params & params, const std::string & value) {
+            size_t idx = 0;
+            const int v = std::stoi(value, &idx);
+            if (idx != value.size() || v <= 0 ||
+                    (size_t) v > std::numeric_limits<size_t>::max() / (1024 * 1024)) {
+                throw std::invalid_argument("HTTP max body size must be a positive number of MiB fitting in size_t");
+            }
+            params.http_max_body_size_mib = v;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_HTTP_MAX_BODY_SIZE"));
+    add_opt(common_arg(
         {"--sse-ping-interval"}, "N",
         string_format("server SSE ping interval in seconds (-1 = disabled, default: %d)", params.sse_ping_interval),
         [](common_params & params, int value) {
