@@ -463,6 +463,43 @@ static bool test_responses_tool_search_streaming_lifecycle() {
     return true;
 }
 
+static bool test_responses_tool_search_query_normalization() {
+    const std::pair<std::string, std::string> cases[] = {
+        {"goals.update_goal", "goals update_goal"},
+        {"goals.get_goal goals.update_goal", "goals get_goal goals update_goal"},
+        {"mcp__websearch.search clinical studies", "mcp__websearch search clinical studies"},
+        {"goals update_goal", "goals update_goal"},
+        {"learn.microsoft.com v3.14 https://mcp__websearch.search goals.other", "learn.microsoft.com v3.14 https://mcp__websearch.search goals.other"},
+    };
+    for (const auto & example : cases) {
+        server_task_result_cmpl_final result {};
+        result.oaicompat_model = "test-model";
+        result.oai_resp_id = "resp_search_normalize";
+        result.generation_params.responses_tool_search = true;
+        result.oaicompat_msg.role = "assistant";
+        result.oaicompat_msg.tool_calls.push_back({"tool_search", json{{"query", example.first}, {"limit", 3}}.dump(), "search"});
+        const auto expected = json{{"query", example.second}, {"limit", 3}};
+        const auto response = result.to_json_oaicompat_resp();
+        if (response.at("output").at(0).at("arguments") != expected) {
+            std::cerr << "tool_search query normalization failed for " << example.first << "\n";
+            return false;
+        }
+        const auto events = result.to_json_oaicompat_resp_stream();
+        bool found = false;
+        for (const auto & event : events) {
+            if (event.value("event", std::string()) == "response.output_item.done" &&
+                event.at("data").at("item").value("type", std::string()) == "tool_search_call") {
+                found = event.at("data").at("item").at("arguments") == expected;
+            }
+        }
+        if (!found || events.back().at("data").at("response").at("output").at(0).at("arguments") != expected) {
+            std::cerr << "tool_search streaming query normalization failed for " << example.first << "\n";
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool test_responses_compaction_update(bool nemo = false) {
     const std::string template_path = nemo ? "models/templates/llama-cpp-nemochonk-based-codex.jinja" :
         "models/templates/llama-cpp-qwen-based-codex.jinja";
@@ -820,6 +857,9 @@ int main() {
         return 1;
     }
 
+    if (!test_responses_tool_search_query_normalization()) {
+        return 1;
+    }
     if (!test_responses_tool_search_streaming_lifecycle()) {
         return 1;
     }

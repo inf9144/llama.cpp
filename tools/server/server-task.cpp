@@ -83,6 +83,33 @@ static bool server_task_is_response_tool_search(
     return responses_tool_search && tool_call.name == "tool_search";
 }
 
+static bool tool_search_identifier(const std::string & text) {
+    return !text.empty() && text.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == std::string::npos;
+}
+
+static std::string normalize_tool_search_query(std::string query) {
+    // Codex searches namespace and function metadata as separate terms.
+    // Do not change ordinary dotted text, versions, domains or URLs.
+    size_t pos = 0;
+    while ((pos = query.find_first_not_of(" \t\r\n", pos)) != std::string::npos) {
+        size_t end = query.find_first_of(" \t\r\n", pos);
+        if (end == std::string::npos) {
+            end = query.size();
+        }
+        const std::string word = query.substr(pos, end - pos);
+        std::string tool_namespace;
+        std::string tool_name;
+        if (server_chat_decode_namespace_tool_name(word, tool_namespace, tool_name) &&
+            tool_search_identifier(tool_namespace) && tool_search_identifier(tool_name) &&
+            ((tool_namespace == "goals" && (tool_name == "create_goal" || tool_name == "get_goal" || tool_name == "update_goal")) ||
+             (tool_namespace.compare(0, 5, "mcp__") == 0 && tool_namespace.size() > 5))) {
+            query[pos + tool_namespace.size()] = ' ';
+        }
+        pos = end;
+    }
+    return query;
+}
+
 static json server_task_build_response_tool_search_call(
         const common_chat_tool_call & tool_call,
         const std::string & status) {
@@ -95,6 +122,9 @@ static json server_task_build_response_tool_search_call(
     }
     if (!arguments.is_object()) {
         throw std::runtime_error("Responses tool_search arguments must be a JSON object");
+    }
+    if (arguments.contains("query") && arguments.at("query").is_string()) {
+        arguments["query"] = normalize_tool_search_query(arguments.at("query").get<std::string>());
     }
 
     return json {

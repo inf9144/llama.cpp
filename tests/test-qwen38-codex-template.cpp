@@ -778,7 +778,7 @@ int main() {
         std::cerr << "tool_search_output model context was not valid JSON: " << e.what() << "\n";
         return 1;
     }
-    if (!followup_tool_context.value("deferred_tools_now_callable", false) ||
+    if (followup_tool_context.contains("deferred_tools_now_callable") ||
         followup_tool_context.value("instruction", std::string()).find("dynamically callable") == std::string::npos ||
         followup_tool_context.value("instruction", std::string()).find("exact returned tool name") == std::string::npos ||
         !followup_tool_context.contains("tools") ||
@@ -786,6 +786,17 @@ int main() {
         followup_tool_context.at("tools").size() != 1 ||
         followup_tool_context.at("tools")[0]["function"]["name"] != "mcp__calendar.create_event") {
         std::cerr << "tool_search_output did not mark the discovered tool as dynamically callable\n";
+        return 1;
+    }
+
+    auto empty_followup_request = followup_request;
+    empty_followup_request["input"].push_back(json::parse(R"({"type":"tool_search_call","call_id":"empty","execution":"client","arguments":{"query":"unknown"}})"));
+    empty_followup_request["input"].push_back(json::parse(R"({"type":"tool_search_output","call_id":"empty","execution":"client","tools":[]})"));
+    const auto empty_followup = server_chat_convert_responses_to_chatcmpl(empty_followup_request);
+    if (empty_followup.at("__llamacpp_responses_deferred_tools") != converted_followup.at("__llamacpp_responses_deferred_tools") ||
+        empty_followup.at("__llamacpp_responses_deferred_tool_blocks").at("empty") != json::array() ||
+        json::parse(empty_followup.at("messages").back().at("content").get<std::string>()) != json{{"tools", json::array()}}) {
+        std::cerr << "Empty tool search revoked earlier tools or reported misleading availability\n";
         return 1;
     }
 

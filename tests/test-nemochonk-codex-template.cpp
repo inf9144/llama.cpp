@@ -236,6 +236,67 @@ int main() try {
     check(compact_snapshot_session.prompt().str().compare(0, repeat_prompt.size(), repeat_prompt) == 0, "compaction changed cumulative snapshot");
     check(compact_snapshot_session.grammar().empty(), "compaction enabled snapshot grammar");
 
+    // Goal continuation is a Codex user-role control message, not the user's objective.
+    // Qualify its references before discovery and never change that prefix later.
+    auto goal_body = body;
+    const std::string goal_context = "<codex_internal_context source=\"goal\">\n"
+        "Retrieve with get_goal. Call update_goal with status \"complete\". Use goals.get_goal or create_goal.\n"
+        "Do not modify other.get_goal, get_goal_suffix or update_goal.json.\n</codex_internal_context>";
+    const std::string expected_goal_context = "<codex_internal_context source=\"goal\">\n"
+        "Retrieve with goals.get_goal. Call goals.update_goal with status \"complete\". Use goals.get_goal or goals.create_goal.\n"
+        "Do not modify other.get_goal, get_goal_suffix or update_goal.json.\n</codex_internal_context>";
+    const std::string objective = "<codex_internal_context source=\"goal_objective\">Implement update_goal.</codex_internal_context>";
+    goal_body["input"].push_back(json{{"role", "user"}, {"content", goal_context}});
+    goal_body["input"].push_back(json{{"role", "user"}, {"content", objective}});
+    const auto goal_initial = request(opt, goal_body).prompt().str();
+    check(goal_initial.find(expected_goal_context) != std::string::npos, "goal instructions use names inconsistent with model catalog");
+    check(goal_initial.find(objective) != std::string::npos, "goal objective was changed");
+    check(goal_initial.find("goals.goals.") == std::string::npos, "goal names qualified twice");
+
+    const auto empty_call = json::parse(R"({"type":"tool_search_call","call_id":"empty","execution":"client","arguments":{"query":"unknown"}})");
+    const auto empty_result = json::parse(R"({"type":"tool_search_output","call_id":"empty","execution":"client","tools":[]})");
+    auto empty_first = goal_body;
+    empty_first["input"].push_back(empty_call);
+    empty_first["input"].push_back(empty_result);
+    const auto empty_first_prompt = request(opt, empty_first).prompt().str();
+    check(empty_first_prompt.compare(0, goal_initial.size(), goal_initial) == 0, "first empty discovery changed prefix");
+    check_discovery(empty_first_prompt, goal_initial.size(), json::array(), read_tools(goal_initial, 0));
+
+    goal_body["input"].push_back(json::parse(R"({"type":"tool_search_call","call_id":"goals1","execution":"client","arguments":{"query":"goals get_goal update_goal"}})"));
+    goal_body["input"].push_back(json::parse(R"({"type":"tool_search_output","call_id":"goals1","execution":"client","tools":[{"type":"namespace","name":"goals","tools":[{"type":"function","name":"create_goal","description":"Create a goal.","defer_loading":true,"strict":false,"parameters":{"type":"object","properties":{"objective":{"type":"string"},"token_budget":{"type":"integer"}},"required":["objective"],"additionalProperties":false}},{"type":"function","name":"get_goal","description":"Get the current goal.","defer_loading":true,"strict":false,"parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}},{"type":"function","name":"update_goal","description":"Update the goal. Call get_goal first if needed.","defer_loading":true,"strict":false,"parameters":{"type":"object","properties":{"status":{"type":"string","enum":["complete","blocked","paused"],"description":"Use get_goal to check the goal."}},"required":["status"],"additionalProperties":false}}]}]})"));
+    const auto goal_converted = server_chat_convert_responses_to_chatcmpl(goal_body);
+    const auto goal_tools = goal_converted.at("__llamacpp_responses_deferred_tool_blocks").at("goals1");
+    auto goal_catalog = read_tools(goal_initial, 0);
+    for (const auto & goal_tool : goal_tools) {
+        goal_catalog.push_back(native_decl(goal_tool));
+    }
+    check(goal_tools.at(2).at("function").at("description") == "Update the goal. Call goals.get_goal first if needed.", "goal description was not qualified");
+    check(goal_tools.at(2).at("function").at("parameters").at("properties").at("status").at("description") == "Use goals.get_goal to check the goal.", "goal argument description was not qualified");
+    auto goal_session = request(opt, goal_body);
+    const auto goal_prompt = goal_session.prompt().str();
+    check(goal_prompt.compare(0, goal_initial.size(), goal_initial) == 0, "goal discovery altered the historical prefix");
+    check_discovery(goal_prompt, goal_initial.size(), json::array({"goals.create_goal", "goals.get_goal", "goals.update_goal"}), goal_catalog);
+
+    auto goal_empty = goal_body;
+    goal_empty["input"].push_back(empty_call);
+    goal_empty["input"].push_back(empty_result);
+    auto goal_empty_session = request(opt, goal_empty);
+    const auto goal_empty_prompt = goal_empty_session.prompt().str();
+    check(goal_empty_prompt.compare(0, goal_prompt.size(), goal_prompt) == 0, "empty discovery changed previous goal snapshot");
+    check_discovery(goal_empty_prompt, goal_prompt.size(), json::array(), goal_catalog);
+    check(goal_empty_prompt.find("deferred_tools_now_callable") == std::string::npos, "misleading availability flag reached model");
+    check(goal_empty_session.grammar() == goal_session.grammar(), "empty discovery changed goal grammar");
+    const std::string goal_get = R"([TOOL_CALLS]goals.get_goal[ARGS]{})";
+    const std::string goal_update = R"([TOOL_CALLS]goals.update_goal[ARGS]{"status":"complete"})";
+    check(accepts(goal_empty_session.grammar(), R"([TOOL_CALLS]goals.create_goal[ARGS]{"objective":"Test"})"), "create_goal unavailable after empty discovery");
+    check(accepts(goal_empty_session.grammar(), goal_get), "get_goal unavailable after empty discovery");
+    check(accepts(goal_empty_session.grammar(), goal_update), "update_goal unavailable after empty discovery");
+    const auto goal_msg = goal_empty_session.finish(common_chat_input(goal_update));
+    check(goal_msg.tool_calls.size() == 1, "goal call not parsed");
+    const auto goal_item = server_task_build_response_function_call(goal_msg.tool_calls[0], "completed");
+    check(goal_item.at("namespace") == "goals" && goal_item.at("name") == "update_goal", "goal namespace roundtrip");
+    check(json::parse(goal_item.at("arguments").get<std::string>()).at("status") == "complete", "goal status roundtrip");
+
     auto patch_session = request(opt, body);
     const std::string patch_wire = R"([TOOL_CALLS]apply_patch[ARGS]{"input":"*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch"})";
     const auto patch_msg = patch_session.finish(common_chat_input(patch_wire));

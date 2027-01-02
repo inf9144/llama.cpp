@@ -61,6 +61,44 @@ bool server_chat_decode_namespace_tool_name(const std::string & flat_name, std::
     return !tool_namespace.empty() && !tool_name.empty();
 }
 
+static bool codex_goal_name_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+static std::string qualify_codex_goal_tool_names(std::string text) {
+    for (const std::string name : {"create_goal", "get_goal", "update_goal"}) {
+        size_t pos = 0;
+        while ((pos = text.find(name, pos)) != std::string::npos) {
+            const size_t end = pos + name.size();
+            const bool bare_start = pos == 0 || (!codex_goal_name_char(text[pos - 1]) && text[pos - 1] != '.');
+            const bool bare_end = end == text.size() || (!codex_goal_name_char(text[end]) &&
+                !(text[end] == '.' && end + 1 < text.size() && codex_goal_name_char(text[end + 1])));
+            if (bare_start && bare_end) {
+                text.insert(pos, "goals.");
+                pos += 6;
+            }
+            pos += name.size();
+        }
+    }
+    return text;
+}
+
+static std::string normalize_codex_goal_context(const std::string & text) {
+    const std::string open = "<codex_internal_context source=\"goal\">";
+    const std::string close = "</codex_internal_context>";
+    const size_t start = text.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos || text.compare(start, open.size(), open) != 0) {
+        return text;
+    }
+    const size_t begin = start + open.size();
+    const size_t end = text.find(close, begin);
+    if (end == std::string::npos) {
+        return text;
+    }
+    // Rewrite only Codex's continuation instructions, not the user's goal objective.
+    return text.substr(0, begin) + qualify_codex_goal_tool_names(text.substr(begin, end - begin)) + text.substr(end);
+}
+
 json server_chat_convert_responses_tools(const json & tools) {
     if (!tools.is_array()) {
         throw std::invalid_argument("'tools' must be an array of objects");
@@ -164,6 +202,22 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
             append_property_description(
                 "session_id",
                 "Session ID returned by exec_command to interact with.");
+        }
+
+        if (tool_namespace == "goals" && (function_name == "create_goal" || function_name == "get_goal" || function_name == "update_goal")) {
+            if (function_tool.contains("description") && function_tool.at("description").is_string()) {
+                function_tool["description"] = qualify_codex_goal_tool_names(function_tool.at("description").get<std::string>());
+            }
+            if (function_tool.contains("parameters") && function_tool.at("parameters").is_object()) {
+                auto & parameters = function_tool["parameters"];
+                if (parameters.contains("properties") && parameters.at("properties").is_object()) {
+                    for (auto & property : parameters["properties"]) {
+                        if (property.is_object() && property.contains("description") && property.at("description").is_string()) {
+                            property["description"] = qualify_codex_goal_tool_names(property.at("description").get<std::string>());
+                        }
+                    }
+                }
+            }
         }
 
         function_tool.erase("type");
@@ -408,7 +462,9 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                             throw std::invalid_argument("'Input text' requires 'text'");
                         }
                         chatcmpl_content.push_back({
-                            {"text", input_item.at("text")},
+                            {"text", item.at("role") == "user" && input_item.at("text").is_string()
+                                ? json(normalize_codex_goal_context(input_item.at("text").get<std::string>()))
+                                : input_item.at("text")},
                             {"type", "text"},
                         });
                     } else if (type == "input_image") {
@@ -543,19 +599,16 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                     }
                 }
 
-                if (!discovered_tools.empty()) {
-                    // Preserve the schema at its discovery point, including repeated discoveries.
-                    responses_deferred_tool_blocks[item.at("call_id").get<std::string>()] = discovered_tools;
-                }
+                // Empty searches are also native discovery results; the catalog stays cumulative.
+                responses_deferred_tool_blocks[item.at("call_id").get<std::string>()] = discovered_tools;
 
-                const json discovered_tool_context = {
-                    {"deferred_tools_now_callable", !discovered_tools.empty()},
-                    {"instruction",
+                json discovered_tool_context = {{"tools", discovered_tools}};
+                if (!discovered_tools.empty()) {
+                    discovered_tool_context["instruction"] =
                         "Any tools listed below are dynamically callable on this model turn even if they were absent "
                         "from the original static tool list. Invoke an exact returned tool name using its returned "
-                        "argument schema."},
-                    {"tools", discovered_tools},
-                };
+                        "argument schema.";
+                }
 
                 chatcmpl_messages.push_back(json {
                     {"content", discovered_tool_context.dump()},
@@ -756,6 +809,8 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                    "This searches deferred tool metadata; it does not perform the underlying task. "
                     "Search for the tool or capability you need, not for the task-specific data or arguments that you intend to pass to that tool. "
                     "Tools returned by tool_search are dynamically callable on the following model turn even if they were absent from the original static tool list. "
+                    "Previously discovered tools remain available while their discovery is in the conversation history; an empty search result does not revoke them. "
+                    "Use already discovered tools without searching for them again. "
                     "After discovery, invoke the exact returned tool name using its returned argument schema. "
                     "Do not substitute a different tool, shell command, or placeholder merely because the discovered tool was absent from the original static tool list. "
                     "If the needed capability was not returned, search again using the desired tool or capability rather than guessing a substitute.";
